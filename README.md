@@ -1,2 +1,645 @@
-# cloudhsm-pqc-ml-dsa
-在 CloudHSM 上使用 PQC 量子安全算法 ML-DSA
+# 在 CloudHSM 上使用 PQC 量子安全算法 ML-DSA 密钥做签名和校验
+
+## 一、背景
+
+## 二、环境说明
+
+环境需求如下：
+
+- 使用最新 JDK 25.0.5 以上版本，其网络库内置了 TLS 1.3 和 PQC 算法支持，在连接 AWS 服务 API 时候会自动启用 PQC 算法；具体发行版可以是 OpenJDK，也可以是 Amazon 的发行版 Corretto；
+- 使用 CloudHSM CLI 5.18.1 版本或更高；
+- 使用 CloudHSM JCE Provider SDK 5.18.1 版本或更高，并开启静态编译，将 SDK 打包到 Jar 中；
+- 最新版 Maven 构建。
+
+本文的测试环境为 Ubuntu 22.04 LTS。OpenSSL 从 3.5.0 版本开始内置 ML-DSA 算法，而各版本 Ubuntu 操作系统自带的 OpenSSL 版本如下：
+
+| Ubuntu 版本 | 代号 | 系统自带 OpenSSL 版本 | 是否支持 ML-DSA |
+| --- | --- | --- | --- |
+| 22.04 LTS | jammy | 3.0.2 | 否 |
+| 24.04 LTS | noble | 3.0.13 | 否 |
+| 25.04 | plucky | 3.4.1 | 否 |
+| 25.10 | questing | 3.5.3 | 是 |
+| 26.04 LTS | resolute | 3.5.5 | 是 |
+
+Ubuntu LTS 版本在生命周期内只向 OpenSSL 回移植安全补丁，不升级大版本，因此 Ubuntu 22.04 与 24.04 无法通过 `apt` 获得支持 ML-DSA 的 OpenSSL。
+
+本文的操作不需要升级 OpenSSL。系统自带的 OpenSSL 3.0 虽然无法解析 ML-DSA 公钥和证书，但不影响 CloudHSM CLI 和 SDK 工作：CloudHSM CLI 与 JCE Provider SDK 的 ML-DSA 运算都在 HSM 内完成，客户端程序也不链接系统的 OpenSSL 库。执行如下命令查看 CloudHSM CLI 的动态库依赖：
+
+```shell
+ldd /opt/cloudhsm/bin/cloudhsm-cli
+```
+
+返回结果如下：
+
+```shell
+	linux-vdso.so.1 (0x00007ffff9390000)
+	libgcc_s.so.1 => /lib/x86_64-linux-gnu/libgcc_s.so.1 (0x0000793cdb60c000)
+	libm.so.6 => /lib/x86_64-linux-gnu/libm.so.6 (0x0000793cd9719000)
+	libc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x0000793cd9400000)
+	/lib64/ld-linux-x86-64.so.2 (0x0000793cdb637000)
+```
+
+可以看到，CloudHSM CLI 只依赖 C 运行库，不依赖 `libssl` 与 `libcrypto`。JCE Provider SDK 5.18.1 的 Jar 包内置的本地库 `native/libcloudhsm_jce.so` 同样不依赖这两个库。系统自带 OpenSSL 的版本只影响在 HSM 之外解析 ML-DSA 公钥、证书或进行软件验签。如果确实需要在本机执行这类操作，建议将 OpenSSL 3.5 编译安装到 `/opt` 下的独立目录，或在 Ubuntu 26.04 容器中运行，不要覆盖系统自带的 OpenSSL，以免影响 apt、OpenSSH 等依赖系统 OpenSSL 库的软件。
+
+## 三、ML-DSA 密钥类型与参数集选择
+
+### 1、ML-DSA 密钥类型说明
+
+ML-DSA（Module-Lattice-Based Digital Signature Algorithm）由 NIST FIPS 204 定义，是专用的数字签名算法。标准中只规定了密钥对生成、签名和验签三种运算，没有加密、解密、密钥封装或密钥协商运算。因此 ML-DSA 公钥不能用于加密数据，私钥也不能用于解密。这一点与传统算法不同：
+
+- RSA：签名与加密基于同一个陷门置换运算，同一对密钥在数学上既能签名也能加密，因此需要通过 `sign`、`encrypt` 等属性限定用途；
+- ECC：签名使用 ECDSA，密钥协商使用 ECDH，二者可以共用同一条曲线，但属于不同的算法；
+- 后量子算法：签名与加密拆分为两个独立的标准。ML-DSA（FIPS 204）只负责签名，ML-KEM（Module-Lattice-Based Key-Encapsulation Mechanism，FIPS 203）负责密钥封装，用于替代 RSA 加密和 ECDH 密钥交换。
+
+反映到 CloudHSM 的密钥属性上，ML-DSA 私钥只能开启 `sign` 属性，公钥只能开启 `verify` 属性，`encrypt`、`decrypt`、`wrap`、`unwrap`、`derive` 属性固定为 `false`，用户无法将其设置为 `true`。第四章第 2 节给出了该限制的实测结果。如果业务需要用后量子算法替代 RSA 加密或数字信封等密钥封装场景，应选择 ML-KEM。CloudHSM 目前不支持 ML-KEM，此类需求可以使用 AWS KMS 的 ML-KEM 密钥实现。
+
+明确了 ML-DSA 只用于签名之后，接下来选择参数集。
+
+### 2、参数集的安全强度与选择
+
+FIPS 204 定义了三个参数集，CloudHSM 全部支持。三者的安全强度与算法标识如下：
+
+| 对比 | ML-DSA-44 | ML-DSA-65 | ML-DSA-87 |
+| --- | --- | --- | --- |
+| NIST 安全类别 | 类别 2 | 类别 3 | 类别 5 |
+| 安全强度参照 | 不低于 SHA-256 碰撞搜索 | 不低于 AES-192 密钥搜索 | 不低于 AES-256 密钥搜索 |
+| 公钥 OID | 2.16.840.1.101.3.4.3.17 | 2.16.840.1.101.3.4.3.18 | 2.16.840.1.101.3.4.3.19 |
+
+作为对照，ECDSA P-256 的经典安全强度为 128 位，但可被大规模量子计算机运行的 Shor 算法破解，不具备抗量子能力。
+
+ML-DSA-65 在安全强度与签名体积之间较为均衡，适合大多数固件签名与证书签发场景，本文以它为例。如果业务需要满足美国 NSA 的 CNSA 2.0（Commercial National Security Algorithm Suite 2.0）要求，则应选择 ML-DSA-87。参数集越高，密钥与签名的体积越大，下一节对此进行量化对比。
+
+### 3、密钥与签名的文件体积
+
+ML-DSA 三个参数集与传统 ECDSA P-256 算法的尺寸对比如下：
+
+| 对比 | ECDSA P-256 | ML-DSA-44 | ML-DSA-65 | ML-DSA-87 |
+| --- | --- | --- | --- | --- |
+| 公钥长度（字节） | 65 | 1312（约 20 倍） | 1952（约 30 倍） | 2592（约 40 倍） |
+| 私钥长度（字节） | 32 | 2560（80 倍） | 4032（126 倍） | 4896（153 倍） |
+| 签名长度（字节） | 64 | 2420（约 38 倍） | 3309（约 52 倍） | 4627（约 72 倍） |
+
+表中括号内的倍数是 ML-DSA 与 ECDSA P-256 相比的尺寸放大倍数，均按未经 ASN.1 封装的原始长度计算：ECDSA P-256 的公钥为 65 字节的非压缩椭圆曲线点，私钥为 32 字节的标量，签名为 r 与 s 两个 32 字节整数拼接而成的 64 字节；ML-DSA 的私钥长度为 FIPS 204 规定的完整编码格式，也是 CloudHSM 回显中 `key-length-bytes` 显示的长度。由于私钥始终保存在 HSM 内，对业务影响最大的是公钥和签名：以本文选用的 ML-DSA-65 为例，公钥约为 ECDSA P-256 的 30 倍，签名约为 52 倍。
+
+改用 ML-DSA 后，固件包中携带的签名、设备中预置的验签公钥以及证书链的体积都会相应增大，在设备存储空间或传输带宽受限的场景下需要提前评估。
+
+下面转向使用 CloudHSM CLI 生成 ML-DSA 密钥。
+
+## 四、使用 CloudHSM CLI 生成 ML-DSA 密钥并做签名和校验
+
+### 1、集群初始化和连接
+
+假设已经创建好 CloudHSM，并完成了设备激活，同时创建了用于操作密钥的普通权限用户 `user01`。现在以 `user01` 身份登陆。
+
+ML-DSA 密钥只能在 hsm2m.medium 机型的集群上生成，CloudHSM CLI 的版本须为 5.18.0 或更高。执行如下命令确认 CLI 版本与 HSM 工作模式：
+
+```shell
+/opt/cloudhsm/bin/cloudhsm-cli --version
+/opt/cloudhsm/bin/cloudhsm-cli cluster hsm-info
+```
+
+返回结果如下：
+
+```shell
+cloudhsm-cli 5.18.1
+{
+  "error_code": 0,
+  "data": {
+    "hsms": [
+      {
+        "vendor": "Marvell Semiconductors, Inc.",
+        "model": "LS2",
+        "serial-number": "B.0RCN2437B06532",
+        "hardware-version-major": "B",
+        "hardware-version-minor": "0",
+        "firmware-version-major": "10",
+        "firmware-version-minor": "23",
+        "firmware-build-number": "0606",
+        "firmware-id": "MARVELL-LS2-FW-10.23-0606",
+        "fips-state": "0 [non-FIPS mode with single factor authentication]"
+      }
+    ]
+  }
+}
+```
+
+本文测试集群为非 FIPS 模式。根据 AWS 官方文档，自 2026 年 9 月 1 日起，hsm2m.medium 的 FIPS 模式集群同样可以使用 ML-DSA，因此以下命令在两种模式下相同。
+
+如果当前集群只有一个 HSM 节点（测试环境常见），需要先禁用密钥可用性检查，否则后续操作密钥时会报告 `Cannot perform the requested key operation as the key must be available on at least 2 HSMs`。执行如下命令：
+
+```shell
+sudo /opt/cloudhsm/bin/configure-cli --disable-key-availability-check
+```
+
+注意：生产集群应在不同可用区部署至少两个 HSM，并保持该检查处于启用状态。该检查用于确认密钥已同步到至少两个 HSM，关闭后如果唯一持有密钥的 HSM 发生故障，尚未进入集群备份的密钥将无法恢复。
+
+执行如下命令进入 CloudHSM CLI 交互模式，并以 Crypto User 角色登录：
+
+```shell
+/opt/cloudhsm/bin/cloudhsm-cli interactive
+login --username user01 --role crypto-user
+```
+
+输入 `user01` 的密码后，返回结果如下：
+
+```shell
+aws-cloudhsm > login --username user01 --role crypto-user
+Enter password:
+{
+  "error_code": 0,
+  "data": {
+    "username": "user01",
+    "role": "crypto-user"
+  }
+}
+```
+
+以上完成了 CLI 与集群的连接和登录。接下来生成密钥。
+
+### 2、生成 ML-DSA 密钥
+
+本节按照第三章的分析选用 ML-DSA-65 参数集。执行如下命令创建密钥，并将私钥留在 CloudHSM，公钥下载到运行 CloudHSM CLI 的环境上。
+
+```shell
+key generate-asymmetric-pair ml-dsa \
+    --mldsa-algorithm ML-DSA-65 \
+    --public-label cli-ml-dsa-65-public \
+    --private-label cli-ml-dsa-65-private \
+    --public-attributes verify=true \
+    --private-attributes sign=true extractable=false
+```
+
+各参数的含义如下：
+
+- `--mldsa-algorithm`：指定参数集，可选值为 `ML-DSA-44`、`ML-DSA-65`、`ML-DSA-87`；
+- `--public-label` 与 `--private-label`：公钥与私钥的标签，后续导出公钥、签名和验签时通过标签检索密钥；
+- `--public-attributes verify=true`：允许公钥用于验签。该属性默认为 `false`；
+- `--private-attributes sign=true`：允许私钥用于签名。该属性默认为 `false`，不显式设置时生成的私钥无法签名；
+- `--private-attributes extractable=false`：禁止私钥以封装（Wrap）方式导出 HSM。该属性默认为 `true`，设置为 `false` 后不能再改回 `true`。
+
+返回结果如下：
+
+```json
+{
+  "error_code": 0,
+  "data": {
+    "public_key": {
+      "key-reference": "0x0000000000002e2d",
+      "key-info": {
+        "key-owners": [
+          {
+            "username": "user01",
+            "key-coverage": "full"
+          }
+        ],
+        "shared-users": [],
+        "key-quorum-values": {
+          "manage-key-quorum-value": 0,
+          "use-key-quorum-value": 0
+        },
+        "cluster-coverage": "full"
+      },
+      "attributes": {
+        "key-type": "ml-dsa",
+        "label": "cli-ml-dsa-65-public",
+        "id": "0x",
+        "check-value": "0x6f00d3",
+        "class": "public-key",
+        "encrypt": false,
+        "decrypt": false,
+        "token": true,
+        "always-sensitive": false,
+        "derive": false,
+        "destroyable": true,
+        "extractable": true,
+        "local": true,
+        "modifiable": true,
+        "never-extractable": false,
+        "private": true,
+        "mldsa-algorithm": "ML-DSA-65",
+        "sensitive": false,
+        "sign": false,
+        "trusted": false,
+        "unwrap": false,
+        "verify": true,
+        "wrap": false,
+        "wrap-with-trusted": false,
+        "key-length-bytes": 1952
+      }
+    },
+    "private_key": {
+      "key-reference": "0x0000000000001cfa",
+      "key-info": {
+        "key-owners": [
+          {
+            "username": "user01",
+            "key-coverage": "full"
+          }
+        ],
+        "shared-users": [],
+        "key-quorum-values": {
+          "manage-key-quorum-value": 0,
+          "use-key-quorum-value": 0
+        },
+        "cluster-coverage": "full"
+      },
+      "attributes": {
+        "key-type": "ml-dsa",
+        "label": "cli-ml-dsa-65-private",
+        "id": "0x",
+        "check-value": "0x6f00d3",
+        "class": "private-key",
+        "encrypt": false,
+        "decrypt": false,
+        "token": true,
+        "always-sensitive": true,
+        "derive": false,
+        "destroyable": true,
+        "extractable": false,
+        "local": true,
+        "modifiable": true,
+        "never-extractable": true,
+        "private": true,
+        "mldsa-algorithm": "ML-DSA-65",
+        "sensitive": true,
+        "sign": true,
+        "trusted": false,
+        "unwrap": false,
+        "verify": false,
+        "wrap": false,
+        "wrap-with-trusted": false,
+        "key-length-bytes": 4032
+      }
+    }
+  }
+}
+```
+
+从返回结果可以确认以下几点：
+
+- 公钥长度 `key-length-bytes` 为 1952 字节，私钥为 4032 字节，与 ML-DSA-65 的规格一致；
+- 公钥与私钥的 `check-value` 相同（`0x6f00d3`），说明二者属于同一个密钥对；
+- 私钥的 `local` 为 `true`，表示私钥在 HSM 内部生成；`sensitive` 与 `never-extractable` 均为 `true`，表示私钥明文从未离开 HSM，也不能被封装导出；
+- `key-reference` 是密钥在集群内的句柄，后续命令既可以用标签检索，也可以用 `key-reference=0x0000000000001cfa` 这种方式直接引用；
+- 公钥与私钥的 `encrypt`、`decrypt`、`wrap`、`unwrap`、`derive` 属性均为 `false`，私钥只有 `sign` 为 `true`，公钥只有 `verify` 为 `true`。
+
+上述加密类属性为 `false` 的原因见第三章第 1 节。CloudHSM 在生成 ML-DSA 密钥时会拒绝设置这些属性，下面以会话密钥方式进行验证（`--session` 参数生成的密钥仅存在于当前会话，会话结束即销毁，不会残留在 HSM 中），执行如下命令：
+
+```shell
+key generate-asymmetric-pair ml-dsa \
+    --session \
+    --mldsa-algorithm ML-DSA-44 \
+    --public-label t-pub \
+    --private-label t-priv \
+    --public-attributes encrypt=true \
+    --private-attributes decrypt=true
+```
+
+返回结果如下：
+
+```json
+{
+  "error_code": 1,
+  "data": "Attribute encrypt cannot be set to the value true by the user for this operation"
+}
+```
+
+将公钥属性改为 `wrap=true` 时，返回错误同样为 `Attribute wrap cannot be set to the value true by the user for this operation`。由此可见，这些属性为 `false` 并非需要手工调整的默认值，而是算法决定的固定取值。
+
+注意：CloudHSM 不支持导入 ML-DSA 私钥，且本例中私钥已设置为不可导出，因此该私钥唯一的恢复途径是 CloudHSM 集群备份。执行 `key delete` 删除私钥前，务必确认没有业务仍在使用该密钥，并确认备份保留策略符合要求，否则用该私钥签名的固件或证书将无法再由同一密钥续签。
+
+密钥对生成后，私钥始终留在 HSM 内，下面将公钥下载到本地。
+
+### 3、下载密钥到运行 CLI 的本地并校验算法
+
+CloudHSM CLI 的 `key generate-file` 命令在目标为公钥时，导出标准 PEM 格式的公钥；在目标为私钥时，只导出指向 HSM 内私钥的引用文件，不包含私钥材料。在交互模式下执行如下命令：
+
+```shell
+key generate-file \
+    --encoding pem \
+    --path cli-ml-dsa-65-public.pem \
+    --filter attr.label=cli-ml-dsa-65-public attr.class=public-key
+```
+
+返回结果如下：
+
+```json
+{
+  "error_code": 0,
+  "data": {
+    "message": "Successfully generated key file"
+  }
+}
+```
+
+公钥文件生成在启动 CloudHSM CLI 时所在的目录。执行 `quit` 退出交互模式，然后执行如下命令查看公钥文件：
+
+```shell
+head -3 cli-ml-dsa-65-public.pem
+wc -c cli-ml-dsa-65-public.pem
+```
+
+返回结果如下：
+
+```shell
+-----BEGIN PUBLIC KEY-----
+MIIHsjALBglghkgBZQMEAxIDggehAMMOlM1SUuWMrFBAbDmXGF3EHBzYBZVw2aZ9
+SdbVboL728lbVZy1/nYIQDCrH0+00BdvFH22FiUyEIAXA7ME/Q7auWrEcasd1hVa
+2726 cli-ml-dsa-65-public.pem
+```
+
+该文件共 44 行，大小为 2726 字节，而同等用途的 ECDSA P-256 公钥 PEM 文件只有约 180 字节。执行如下命令解析其 ASN.1 结构：
+
+```shell
+openssl asn1parse -in cli-ml-dsa-65-public.pem
+```
+
+返回结果如下：
+
+```shell
+    0:d=0  hl=4 l=1970 cons: SEQUENCE          
+    4:d=1  hl=2 l=  11 cons: SEQUENCE          
+    6:d=2  hl=2 l=   9 prim: OBJECT            :2.16.840.1.101.3.4.3.18
+   17:d=1  hl=4 l=1953 prim: BIT STRING        
+```
+
+该文件是 RFC 9881 定义的标准 SubjectPublicKeyInfo 结构。其中算法 OID `2.16.840.1.101.3.4.3.18` 即 `id-ml-dsa-65`，算法标识中没有参数字段；BIT STRING 长度为 1953 字节，由 1 字节的未使用位计数和 1952 字节的公钥组成。因此该公钥可以直接交给其他支持 ML-DSA 的密码库使用，例如设备端验签程序，或用于签发证书的 CA 程序。
+
+本文测试环境为 Ubuntu 22.04，系统自带的 OpenSSL 3.0.2 只能解析上述 ASN.1 结构，无法识别 ML-DSA 算法，执行 `openssl pkey -pubin -in cli-ml-dsa-65-public.pem -text` 会报告 `unsupported` 错误。OpenSSL 从 3.5.0 版本开始内置 ML-DSA，如需在 CloudHSM 之外用 OpenSSL 查看公钥或验签，需要使用 3.5.0 及以上版本。
+
+公钥格式和算法确认无误后，接下来进行签名测试。
+
+### 4、对某数据文件做签名测试
+
+本节验证该密钥对可以正常签名和验签。为了便于在 Shell 中处理签名结果，这里改用 CloudHSM CLI 的单命令模式，通过环境变量 `CLOUDHSM_ROLE` 和 `CLOUDHSM_PIN` 传入登录信息。执行如下命令：
+
+```shell
+export CLOUDHSM_ROLE=crypto-user
+export CLOUDHSM_PIN=user01:<user01-password>
+
+echo -n "hello ml-dsa" > data.txt
+
+/opt/cloudhsm/bin/cloudhsm-cli crypto sign ml-dsa \
+    --key-filter attr.label=cli-ml-dsa-65-private attr.class=private-key \
+    --data-type raw \
+    --hash-function shake256 \
+    --data-path data.txt \
+    | jq -r '.data.signature' | base64 -d > data.sig
+
+ls -l data.sig
+```
+
+返回结果如下：
+
+```shell
+-rw-rw-r-- 1 ubuntu ubuntu 3309 Dec 11 13:01 data.sig
+```
+
+`crypto sign ml-dsa` 命令在 JSON 回显的 `data.signature` 字段中以 Base64 编码返回签名值，上述命令将其解码为二进制文件。签名长度为 3309 字节，与 ML-DSA-65 的规格一致。参数 `--data-type raw` 表示由 HSM 对原始消息完成完整的 ML-DSA 签名运算；参数 `--hash-function` 目前只能取 `shake256`，这是 ML-DSA 算法内部使用的哈希函数，并非 HashML-DSA 模式。`raw` 模式需要把整个文件传给 HSM，只适用于几 KB 的小文件，大体积文件的处理方法见本章第 5 节。
+
+使用 HSM 中的公钥验签，执行如下命令：
+
+```shell
+/opt/cloudhsm/bin/cloudhsm-cli crypto verify ml-dsa \
+    --key-filter attr.label=cli-ml-dsa-65-public attr.class=public-key \
+    --data-type raw \
+    --hash-function shake256 \
+    --data-path data.txt \
+    --signature-path data.sig
+```
+
+返回结果如下：
+
+```json
+{
+  "error_code": 0,
+  "data": {
+    "message": "Signature verified successfully"
+  }
+}
+```
+
+作为对照，将原始数据修改一个字符后再次验签，执行如下命令：
+
+```shell
+echo -n "hello ml-dsb" > bad.txt
+
+/opt/cloudhsm/bin/cloudhsm-cli crypto verify ml-dsa \
+    --key-filter attr.label=cli-ml-dsa-65-public attr.class=public-key \
+    --data-type raw \
+    --hash-function shake256 \
+    --data-path bad.txt \
+    --signature-path data.sig
+```
+
+返回结果如下：
+
+```json
+{
+  "error_code": 1,
+  "data": "The supplied signature is invalid."
+}
+```
+
+数据被篡改后验签失败，说明该 ML-DSA 密钥对工作正常。注意：环境变量 `CLOUDHSM_PIN` 中保存着 Crypto User 的明文密码，测试完成后应执行 `unset CLOUDHSM_PIN` 清除，生产环境不要将密码写入 Shell 历史记录或脚本文件，应改由 AWS Secrets Manager 等密钥管理服务注入。
+
+小文件的签名验签测试完成，下面介绍大体积文件的签名方法。
+
+### 5、对大体积文件做签名
+
+#### (1) 大文件签名算法选择
+
+上一节使用的 `raw` 模式会把整个文件通过网络传给 HSM，单次签名的数据长度存在上限。本文实测 ML-DSA-65 密钥在 `raw` 模式下最多可以签名 12636 字节的数据，数据达到 12637 字节时，CLI 返回 `An error occurred while signing`，CLI 日志 `/opt/cloudhsm/run/cloudhsm-cli.log` 中记录的固件错误如下：
+
+```shell
+ML-DSA Sign operation received firmware error: Input data or parameter is not valid for this operation. Internal error code: 0x00000081
+```
+
+该上限未在官方文档中公布，可能随参数集、SDK 与固件版本变化，不应在业务中依赖。对于固件升级包这类几十 MB 到几百 MB 的文件，应使用 `external-mu` 模式。
+
+`external-mu` 模式的依据来自 FIPS 204 中 ML-DSA 签名算法的内部结构。签名运算的第一步是将公钥和消息压缩为一个 64 字节的消息代表值 μ（mu），后续步骤只有 μ 与私钥共同参与运算，计算公式如下：
+
+```shell
+tr = SHAKE256(公钥, 64 字节)
+M' = 0x00 || 上下文长度 || 上下文 || 消息
+μ  = SHAKE256(tr || M', 64 字节)
+```
+
+其中 `0x00` 是纯 ML-DSA 模式的域分隔符，上下文（context）默认为空，此时上下文长度也为 `0x00`。计算 μ 只需要公钥，不涉及私钥，因此可以放在 HSM 之外完成，HSM 只接收 64 字节的 μ 并完成剩余的签名运算。这样生成的签名与 `raw` 模式对完整文件生成的签名属于同一种标准 ML-DSA 签名，验签方按标准 ML-DSA 算法对完整文件验签即可，不需要知道签名方使用了 `external-mu`。
+
+处理大文件还有其他几种做法，区别如下：
+
+| 对比 | raw 直接签名 | external mu | 应用层先哈希再签名 | PKCS#7 / CMS 签名 |
+| --- | --- | --- | --- | --- |
+| 传给 HSM 的数据 | 完整文件 | 64 字节的 μ | 文件的 SHA-256 等摘要 | 签名属性的 DER 编码 |
+| 文件大小限制 | 本文实测 12636 字节 | 无 | 无 | 无 |
+| 签名对象 | 文件本身 | 文件本身 | 摘要值，而非文件本身 | 包含文件摘要的签名属性 |
+| 验签方式 | 标准 ML-DSA 验签 | 与 raw 相同 | 须按私有约定先计算摘要 | 标准 CMS 验签 |
+| 适用场景 | 几 KB 的小数据 | 大文件的独立签名文件 | 不推荐 | 需要携带证书等元数据的签名包 |
+
+应用层先哈希再签名的做法，即先计算文件的 SHA-256 摘要，再以 `raw` 模式对摘要签名。这样得到的签名是对摘要的签名，验签方必须预先约定摘要算法并先计算摘要，与标准 ML-DSA 验签流程不兼容，因此不推荐使用。另外，FIPS 204 中定义的预哈希变体 HashML-DSA 使用不同的域分隔符，CloudHSM 目前不支持，RFC 9881 也禁止在 X.509 证书中使用 HashML-DSA。如果签名结果需要封装为 PKCS#7 格式并携带签名证书，请参考第六章。
+
+下面使用 `external-mu` 方式对大文件签名。
+
+#### (2) 对大文件计算 μ 并使用 CloudHSM CLI 生成签名
+
+首先生成一个 300 MB 的测试文件，模拟固件升级包。执行如下命令：
+
+```shell
+head -c 300M /dev/urandom > firmware.bin
+ls -lh firmware.bin
+```
+
+返回结果如下：
+
+```shell
+-rw-rw-r-- 1 ubuntu ubuntu 300M Dec 11 13:47 firmware.bin
+```
+
+接下来在 HSM 之外计算 μ。该步骤使用本章第 3 节导出的公钥文件 `cli-ml-dsa-65-public.pem`。执行如下命令：
+
+```shell
+{
+    openssl asn1parse -inform PEM -in cli-ml-dsa-65-public.pem -strparse 17 -noout -out - 2>/dev/null |
+    openssl dgst -shake256 -xoflen 64 -binary
+    printf '\000\000'
+    cat firmware.bin
+} | openssl dgst -shake256 -xoflen 64 -binary > firmware.mu
+
+ls -l firmware.mu
+base64 -w0 firmware.mu; echo
+```
+
+返回结果如下：
+
+```shell
+-rw-rw-r-- 1 ubuntu ubuntu 64 Dec 11 13:47 firmware.mu
+2LhraDrAX4n5QyCXMTzS0COwVfVouS9XrmCRAVZMqf9ZP5/53EYUahwN4x8I242WTz9gjQjlFnWZldWqnyyEEQ==
+```
+
+上述命令按照前文公式依次完成以下工作：
+
+- `openssl asn1parse -strparse 17` 从 PEM 公钥中取出 1952 字节的原始公钥。偏移量 17 即本章第 3 节 `asn1parse` 回显中 BIT STRING 所在的位置，ML-DSA-44、ML-DSA-65、ML-DSA-87 三个参数集的公钥文件中该偏移量相同；
+- 第一个 `openssl dgst -shake256 -xoflen 64` 计算公钥的 64 字节哈希值 tr；
+- `printf '\000\000'` 输出域分隔符 `0x00` 和上下文长度 `0x00`，表示纯 ML-DSA 模式且上下文为空。签名方与验签方使用的上下文必须一致；
+- `cat firmware.bin` 以流式方式读入文件，不会把 300 MB 文件整体加载到内存；
+- 最后一个 `openssl dgst -shake256 -xoflen 64` 对以上拼接结果计算 64 字节的 μ。
+
+无论原始文件多大，计算结果 μ 都只有 64 字节。这一步只用到 SHAKE256 哈希和 ASN.1 解析，不涉及 ML-DSA 算法本身，因此 Ubuntu 22.04 自带的 OpenSSL 3.0.2 即可完成，不需要升级 OpenSSL。
+
+然后将 μ 交给 HSM 签名，参数 `--data-type` 改为 `external-mu`。执行如下命令：
+
+```shell
+/opt/cloudhsm/bin/cloudhsm-cli crypto sign ml-dsa \
+    --key-filter attr.label=cli-ml-dsa-65-private attr.class=private-key \
+    --data-type external-mu \
+    --hash-function shake256 \
+    --data-path firmware.mu \
+    | jq -r '.data.signature' | base64 -d > firmware.sig
+
+ls -l firmware.sig
+```
+
+返回结果如下：
+
+```shell
+-rw-rw-r-- 1 ubuntu ubuntu 3309 Dec 11 13:47 firmware.sig
+```
+
+签名长度为 3309 字节，与文件大小无关。`--data-path` 参数直接读取二进制的 μ 文件；也可以改用 `--data` 参数传入 μ 的 Base64 编码，二者效果相同。
+
+使用 `external-mu` 方式时需要注意以下风险：
+
+- μ 的计算发生在 HSM 之外，HSM 无法判断 μ 对应的是哪个文件。能够调用签名私钥的 Crypto User 可以对任意 μ 签名，因此需要在签名流水线中对待签名文件做审批与留痕，并按最小权限原则控制私钥的使用者；
+- 计算 μ 时使用的公钥必须与签名私钥配对。如果误用其他公钥计算 tr，HSM 仍会返回签名，但该签名无法通过验签。正式发布前，应按照下文的方法对完整文件验签一次；
+- 签名方与验签方必须使用相同的上下文。本文使用空上下文，如果业务使用非空上下文来区分签名用途，需要相应修改 `printf` 输出的上下文长度与上下文内容。
+
+签名生成后，接下来使用 CloudHSM CLI 校验签名。
+
+#### (3) 使用 CloudHSM CLI 校验签名
+
+在 CloudHSM 侧验签时，同样传入 μ，执行如下命令：
+
+```shell
+/opt/cloudhsm/bin/cloudhsm-cli crypto verify ml-dsa \
+    --key-filter attr.label=cli-ml-dsa-65-public attr.class=public-key \
+    --data-type external-mu \
+    --hash-function shake256 \
+    --data-path firmware.mu \
+    --signature-path firmware.sig
+```
+
+返回结果如下：
+
+```json
+{
+  "error_code": 0,
+  "data": {
+    "message": "Signature verified successfully"
+  }
+}
+```
+
+作为对照，将文件第 150 MB 处的一个字节改写后，按相同方法重新计算 μ 并验签。执行如下命令：
+
+```shell
+cp firmware.bin firmware-bad.bin
+printf '\001' | dd of=firmware-bad.bin bs=1 seek=157286400 conv=notrunc 2>/dev/null
+
+{
+    openssl asn1parse -inform PEM -in cli-ml-dsa-65-public.pem -strparse 17 -noout -out - 2>/dev/null |
+    openssl dgst -shake256 -xoflen 64 -binary
+    printf '\000\000'
+    cat firmware-bad.bin
+} | openssl dgst -shake256 -xoflen 64 -binary > firmware-bad.mu
+
+/opt/cloudhsm/bin/cloudhsm-cli crypto verify ml-dsa \
+    --key-filter attr.label=cli-ml-dsa-65-public attr.class=public-key \
+    --data-type external-mu \
+    --hash-function shake256 \
+    --data-path firmware-bad.mu \
+    --signature-path firmware.sig
+```
+
+返回结果如下：
+
+```json
+{
+  "error_code": 1,
+  "data": "The supplied signature is invalid."
+}
+```
+
+HSM 侧验签确认了签名与 μ 的对应关系，下面再用 CloudHSM 之外的标准实现进行校验。
+
+#### (4) 使用纯 OpenSSL（要求 3.5.0 以上版本）基于公钥校验签名
+
+本节验证该签名能被 CloudHSM 之外的标准 ML-DSA 实现识别。设备端或第三方验签程序通常不使用 CloudHSM，而是直接用公钥对完整文件验签。本文在 Ubuntu 26.04 容器中使用其自带的 OpenSSL 3.5.5，以纯 ML-DSA 模式对完整的 300 MB 文件验签，该方式不涉及 μ 的计算。执行如下命令：
+
+```shell
+docker run --rm -v "$PWD":/work -w /work ubuntu:26.04 bash -c "
+    apt-get update -qq >/dev/null 2>&1 && apt-get install -y -qq openssl >/dev/null 2>&1
+    openssl version
+    openssl pkeyutl -verify -pubin -inkey cli-ml-dsa-65-public.pem -rawin -in firmware.bin -sigfile firmware.sig
+    openssl pkeyutl -verify -pubin -inkey cli-ml-dsa-65-public.pem -rawin -in firmware-bad.bin -sigfile firmware.sig"
+```
+
+返回结果如下：
+
+```shell
+OpenSSL 3.5.5 27 Jan 2026 (Library: OpenSSL 3.5.5 27 Jan 2026)
+Signature Verified Successfully
+Signature Verification Failure
+4007FA31B0770000:error:030000EA:digital envelope routines:EVP_DigestVerify:provider signature failure:../crypto/evp/m_sigver.c:779:ML-DSA-65 digest_verify:
+```
+
+OpenSSL 3.5.5 对原始文件验签成功，对篡改后的文件验签失败。这说明 HSM 以 `external-mu` 方式生成的签名就是对完整文件的标准 ML-DSA 签名，设备端只需预置 ML-DSA 公钥，即可使用任意支持 FIPS 204 的密码库验签。系统自带 OpenSSL 版本低于 3.5.0 的环境，例如 Ubuntu 22.04，可以参照第二章的建议使用容器或独立安装目录中的 OpenSSL 3.5。
+
+以上完成了使用 CloudHSM CLI 生成 ML-DSA 密钥对、导出公钥，以及对小文件和大文件的签名验签测试。下面转向使用 Java 代码通过 JCE Provider SDK 生成 ML-DSA 密钥。
+
+## 五、使用 Java 代码通过 JCE Provider SDK 生成 ML-DSA 密钥并做签名和校验
+
+## 六、封装 PKCS#7
+
+## 七、参考文档
+
