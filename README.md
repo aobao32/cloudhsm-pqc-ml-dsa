@@ -2,59 +2,7 @@
 
 ## 一、背景
 
-## 二、基础环境说明
-
-### 1、基础软件说明
-
-为生成 ML-DSA 密钥，环境需求如下：
-
-- 使用最新 JDK 25.0.5 以上版本，其网络库内置了 TLS 1.3 和 PQC 算法支持，在连接 AWS 服务 API 时候会自动启用 PQC 算法；具体发行版可以是 OpenJDK，也可以是 Amazon 的 JDK 发行版 Corretto；
-- 使用 CloudHSM CLI 5.18.1 版本或更高；
-- 使用 CloudHSM JCE Provider SDK 5.18.1 版本或更高，并开启静态编译，将 SDK 打包到 Jar 中；
-- 最新版 Maven 构建。
-
-### 2、OpenSSL 库版本说明
-
-本文的测试环境为 Ubuntu 22.04 LTS。OpenSSL 从 3.5.0 版本开始内置 ML-DSA 算法，而各版本 Ubuntu 操作系统自带的 OpenSSL 版本如下：
-
-| Ubuntu 版本 | 代号 | 系统自带 OpenSSL 版本 | 是否支持 ML-DSA |
-| --- | --- | --- | --- |
-| 22.04 LTS | jammy | 3.0.2 | 否 |
-| 24.04 LTS | noble | 3.0.13 | 否 |
-| 25.04 | plucky | 3.4.1 | 否 |
-| 25.10 | questing | 3.5.3 | 是 |
-| 26.04 LTS | resolute | 3.5.5 | 是 |
-
-Ubuntu LTS 版本在生命周期内只向 OpenSSL 实施安全补丁，不会升级大版本，因此 Ubuntu 22.04 与 24.04 无法通过 `apt` 升级 OpenSSL 获得支持 ML-DSA 的 OpenSSL。虽然如此，本文生成 ML-DSA 密钥并签名的是不需要升级 OpenSSL 的。系统自带的 OpenSSL 3.0 虽然无法解析 ML-DSA 公钥和证书，但不影响 CloudHSM CLI 和 SDK 工作生成密钥和签名：CloudHSM CLI 与 JCE Provider SDK 的 ML-DSA 运算都在 HSM 内完成，客户端程序也不链接系统的 OpenSSL 库。执行如下命令查看 CloudHSM CLI 的动态库依赖：
-
-```shell
-ldd /opt/cloudhsm/bin/cloudhsm-cli
-```
-
-返回结果如下：
-
-```shell
-	linux-vdso.so.1 (0x00007ffff9390000)
-	libgcc_s.so.1 => /lib/x86_64-linux-gnu/libgcc_s.so.1 (0x0000793cdb60c000)
-	libm.so.6 => /lib/x86_64-linux-gnu/libm.so.6 (0x0000793cd9719000)
-	libc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x0000793cd9400000)
-	/lib64/ld-linux-x86-64.so.2 (0x0000793cdb637000)
-```
-
-可以看到，CloudHSM CLI 只依赖 C 运行库，不依赖 `libssl` 与 `libcrypto`。JCE Provider SDK 5.18.1 的 Jar 包内置的本地库 `native/libcloudhsm_jce.so` 同样不依赖这两个库。
-
-所以，关于 OpenSSL 版本的结论是：
-
-- 系统自带 OpenSSL 的版本不影响使用 CloudHSM 生成密钥、使用 CloudHSM 做签名；
-- 如果希望不调用 CloudHSM ，而是在加密机之外的应用代码中用 OpenSSL 库解析 ML-DSA 公钥、用 OpenSSL 库 + 公钥进行验签，那么此时才需要最新 OpenSSL 3.5以上版本。
-
-针对第二个场景，可不替换本机 OpenSSL 库，而是独立安装一个OpenSSL 3.5 版本，采用从源代码做编译并安装到 `/opt` 下的独立目录，这样不会覆盖系统自带的库。此外，也可以用容器方式，在本机启动一个 Ubuntu 26.04 容器，在其中运行 OpenSLL 软件库。
-
-### 3、JDK 版本说明
-
-【待补充】
-
-## 三、ML-DSA 密钥类型、参数集、与签名方式
+## 二、ML-DSA 密钥类型、参数集、与签名方式
 
 ### 1、ML-DSA 密钥类型说明
 
@@ -171,6 +119,79 @@ base64 -w0 firmware.mu; echo
 以上例子中，生成的的 external mu 文件是二进制格式，但为了方面在命令上打印查看，最后一步用 base64 编码输出查看，但文件依然保持二进制格式。
 
 至此，各方面基础知识已经就绪，现在开始生成密钥并做签名。
+
+## 三、基础环境说明
+
+### 1、基础软件说明
+
+为构建应用系统，环境需求如下：
+
+- 使用最新 JDK 25.0.5 以上版本，其网络库内置了 TLS 1.3 和 PQC 算法支持，在连接 AWS 服务 API 时候会自动启用 PQC 算法；具体发行版可以是 OpenJDK，也可以是 Amazon 的 JDK 发行版 Corretto；
+- 使用 CloudHSM CLI 5.18.1 版本或更高；
+- 使用 CloudHSM JCE Provider SDK 5.18.1 版本或更高，并开启静态编译，将 SDK 打包到 Jar 中；
+- 最新版 Maven 构建。
+
+### 2、OpenSSL 库版本说明
+
+本文的测试环境为 Ubuntu 22.04 LTS，包含的是旧版本的 OpenSSL 3.0 版本。OpenSSL 从 3.5.0 版本开始内置 ML-DSA 算法，而各版本 Ubuntu 操作系统自带的 OpenSSL 版本如下：
+
+| Ubuntu 版本 | 代号 | 系统自带 OpenSSL 版本 | 是否内置支持 ML-DSA |
+| --- | --- | --- | --- |
+| 22.04 LTS | jammy | 3.0.2 | 否 |
+| 24.04 LTS | noble | 3.0.13 | 否 |
+| 25.04 | plucky | 3.4.1 | 否 |
+| 25.10 | questing | 3.5.3 | 是 |
+| 26.04 LTS | resolute | 3.5.5 | 是 |
+
+Ubuntu LTS 版本在生命周期内只向 OpenSSL 实施安全补丁，不会升级大版本，因此 Ubuntu 22.04 与 24.04 无法通过 `apt` 升级 OpenSSL 获得支持 ML-DSA 的 OpenSSL。虽然如此，本文生成 ML-DSA 密钥并签名的是不需要升级 OpenSSL 的。系统自带的 OpenSSL 3.0 虽然无法解析 ML-DSA 公钥和证书，但不影响 CloudHSM CLI 和 SDK 工作生成密钥和签名：CloudHSM CLI 与 JCE Provider SDK 的 ML-DSA 运算都在 HSM 内完成，客户端程序也不链接系统的 OpenSSL 库。执行如下命令查看 CloudHSM CLI 的动态库依赖：
+
+```shell
+ldd /opt/cloudhsm/bin/cloudhsm-cli
+```
+
+返回结果如下：
+
+```shell
+	linux-vdso.so.1 (0x00007ffff9390000)
+	libgcc_s.so.1 => /lib/x86_64-linux-gnu/libgcc_s.so.1 (0x0000793cdb60c000)
+	libm.so.6 => /lib/x86_64-linux-gnu/libm.so.6 (0x0000793cd9719000)
+	libc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x0000793cd9400000)
+	/lib64/ld-linux-x86-64.so.2 (0x0000793cdb637000)
+```
+
+可以看到，CloudHSM CLI 只依赖 C 运行库，不依赖 `libssl` 与 `libcrypto`。JCE Provider SDK 5.18.1 的 Jar 包内置的本地库 `native/libcloudhsm_jce.so` 同样不依赖这两个库。
+
+所以，关于 OpenSSL 版本的结论是：
+
+- 系统自带 OpenSSL 的版本不影响使用 CloudHSM 生成密钥、使用 CloudHSM 做签名；
+- 如果希望不调用 CloudHSM ，而是在加密机之外的应用代码中用 OpenSSL 库解析 ML-DSA 公钥、用 OpenSSL 库 + 公钥进行验签，那么此时才需要最新 OpenSSL 3.5以上版本。
+
+针对第二个场景，可不替换本机 OpenSSL 库，而是独立安装一个OpenSSL 3.5 版本，采用从源代码做编译并安装到 `/opt` 下的独立目录，这样不会覆盖系统自带的库。此外，也可以用容器方式，在本机启动一个 Ubuntu 26.04 容器，在其中运行 OpenSLL 软件库。
+
+### 3、JDK 版本说明
+
+调用 CloudHSM 有两层问题需要解决：
+
+- Java 应用程序如何连接 CloudHSM 的 API，这个 TLS 连接是否支持 PQC 算法;
+- 在 CloudHSM 加密机内如何生成 ML-DSA 密钥并签名。
+
+需要区分的是，JDK 的版本是否内置后量子 TLS（PQ-TLS），影响的是应用通过 JSSE 连接到 CloudHSM 的 API 端点时候发起或接收的 TLS 连接，这是一个网络通道需求。第二点 CloudHSM 上的 ML-DSA 运算在 CloudHSM 内完成，并不依赖当前 JDK 是否支持 PQC 算法。所以二者是两个独立问题。虽然如此，第二点，JDK 的版本也有最低要求，受到整个 CloudHSM JCE Provider SDK 5.18.0 最低版本要求是 JDK 17。
+
+如果选择 JDK 17 版本的话，由于内置的 JSSE 网络库是不支持 PQC 算法的，因此连接到 CloudHSM API 是不安全的。此时可以使用 AWS SDK for Java 2.x 的 AWS CRT HTTP 客户端（2.35.11 及以上版本默认启用 PQ-TLS），这样建立 TLS 的过程不再由 JDK 17 的 JSSE 负责，而是改由 AWS CRT 实现。此时的集成工作更加麻烦，只添加 pom.xml 依赖不会改变 AWS SDK 的行为，而是代码里要用 `AwsCrtAsyncHttpClient.builder().build()` 构建 HTTP 客户端，并传给 KMS、S3 等服务客户端的 `.httpClient(...)`，才会走让当前 JDK 的网络连接满足 PQC 算法要求。这一个步骤会带来显著的应用程序改造需求。所以选择支持 PQC 的 JDK 版本意味着更少的改动。
+
+此外，选择 JDK 版本的另一个考量点是长期支持（Long-Term Support，LTS）版本。OpenJDK 项目本身不对某个版本承诺长期维护，LTS 是 Oracle、Amazon、Red Hat 等发行方提供的支持承诺，各发行方均将 8、11、17、21、25 作为 LTS 版本，自 17 起按每两年一个 LTS 的节奏发布。Amazon Corretto 的 LTS 版本按季度提供性能与安全更新，并在季度周期之外发布紧急安全修复。所以选择 JDK 版本不能光考虑 PQC 支持，也要考虑 LTS 长周期支持。
+
+综上所述，确认最低 JDK 版本的刚需是来自 JCE Provider SDK 5.18 系列要求的 JDK 17。在不改动网络连接代码的情况下，强烈选择高版本 JDK 25（OpenJDK 25.0.5）版本，内置了最新 TLS 库，满足以 TLS 1.3 和 PQC 算法连接到 AWS API。否则只选择最低 JDK 17 的话，还需要引入 AWS CRT 并改动网络连接池，工作量较大，因此不推荐 JDK 17版本。
+
+综合对比如下：
+
+| JDK 版本 | 代码兼容性 需要改造应用代码 | 满足 JCE Provider SDK 最低版本要求 | JDK 自身 JSSE PQC 支持 | 需要额外使用 AWS CRT改动网络栈 | 推荐 |
+| --- | --- | --- | --- | --- | --- |
+| 8或11 | 不用改造 | 否 | 否 | N/A |  |
+| 17或21 | 需要改造 | 是 | 否 | 是 | |
+| 25.0.5 | 需要改造 | 是 | 是 | 否 | 最佳推荐 |
+
+基础环境介绍完毕，现在开始跑代码。
 
 ## 四、使用 CloudHSM CLI 生成 ML-DSA 密钥并做签名和校验
 
@@ -653,9 +674,9 @@ printf '\001' | dd of=firmware-bad.bin bs=1 seek=157286400 conv=notrunc 2>/dev/n
 
 CloudHSM 侧验签确认了签名与 μ 的对应关系，下面再用 CloudHSM 之外的标准实现进行校验。
 
-### 6、使用纯 OpenSSL（要求 3.5.0 以上版本）基于公钥文件做验签
+### 6、离线环境使用 OpenSSL（要求 3.5.0 以上版本）基于公钥做验签（模拟设备本地不连接 CloudHSM）
 
-以上例子对小体积数据文件（raw模式传入）、大体积数据文件（external mu 模式计算 SHAKE-256）都是采用的 CloudHSM CLI 来连接加密机做验签。ML-DSA 标准也允许不通过加密机，只在 OpenSSL 层面基于公钥做验签。这类需求因为设备端或第三方验签程序通常是终端设备，位于外部的网络环境、甚至是离线断网的环境，由此就不能连接到 CloudHSM 核心应用。因此这种场景校验时候，需要由高版本的 OpenSSL 来完成，要求版本大于 3.5，即可在本地完成离线校验。
+以上例子对小体积数据文件（raw模式传入）、大体积数据文件（external mu 模式计算 SHAKE-256）的验签都是采用的 CloudHSM CLI 来连接加密机做验签。ML-DSA 标准也允许不通过加密机，只在 OpenSSL 层面基于公钥做验签。这类需求因为设备端或第三方验签程序通常是终端设备，位于外部的网络环境、甚至是离线断网的环境，由此就不能连接到 CloudHSM 核心应用。因此这种场景校验时候，需要由高版本的 OpenSSL 来完成，要求版本大于 3.5，即可在本地完成离线校验。
 
 本文前边所有实验运行环境是在 Ubuntu 22.04 的操作系统中，前文介绍过不方便升级本机 OpenSSL，因此选择在本机操作系统上，临时启动一个容器环境，容器镜像是 Ubuntu 26.04 系统，此镜像中系统自带的 OpenSSL 是 3.5.5 版本，满足对 ML-DSA 模式验签。
 
