@@ -1,0 +1,141 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0
+         http://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <groupId>com.example.cloudhsm</groupId>
+    <artifactId>cloudhsm-pqc-ml-dsa-cms</artifactId>
+    <version>1.0.0</version>
+    <packaging>jar</packaging>
+
+    <name>CloudHSM ML-DSA CMS Demo</name>
+    <description>使用 CloudHSM JCE Provider SDK 5 与 Bouncy Castle 生成并校验 RFC 9882 格式的 ML-DSA CMS 签名</description>
+
+    <properties>
+        <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+        <maven.compiler.release>25</maven.compiler.release>
+        <!-- 与仓库根目录第五章的 pom.xml 保持一致 -->
+        <cloudhsm.version>5.18.1</cloudhsm.version>
+        <cloudhsm.jar.path>/opt/cloudhsm/java/cloudhsm-jce-${cloudhsm.version}.jar</cloudhsm.jar.path>
+        <!-- Bouncy Castle 只用于组装和解析 X.509 证书与 CMS 结构，ML-DSA 运算仍由 CloudHSM 或 JDK 完成 -->
+        <bouncycastle.version>1.87</bouncycastle.version>
+    </properties>
+
+    <dependencies>
+        <!-- CloudHSM JCE Provider SDK 5，由下方 maven-install-plugin 在 validate 阶段安装到本地 Maven 仓库 -->
+        <dependency>
+            <groupId>com.amazonaws</groupId>
+            <artifactId>cloudhsm-jce</artifactId>
+            <version>${cloudhsm.version}</version>
+        </dependency>
+        <!-- CMS 与 X.509 证书的组装、解析（bcpkix 依赖 bcprov 与 bcutil） -->
+        <dependency>
+            <groupId>org.bouncycastle</groupId>
+            <artifactId>bcpkix-jdk18on</artifactId>
+            <version>${bouncycastle.version}</version>
+        </dependency>
+    </dependencies>
+
+    <build>
+        <plugins>
+            <!-- 将 /opt/cloudhsm/java 下的 SDK Jar 安装到本地 Maven 仓库，与第五章相同 -->
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-install-plugin</artifactId>
+                <version>3.2.0</version>
+                <executions>
+                    <execution>
+                        <id>install-cloudhsm-jce</id>
+                        <phase>validate</phase>
+                        <goals>
+                            <goal>install-file</goal>
+                        </goals>
+                        <configuration>
+                            <groupId>com.amazonaws</groupId>
+                            <artifactId>cloudhsm-jce</artifactId>
+                            <version>${cloudhsm.version}</version>
+                            <packaging>jar</packaging>
+                            <file>${cloudhsm.jar.path}</file>
+                            <generatePom>true</generatePom>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
+
+            <!-- 把第五章的源码目录加入编译，复用 CloudHsmMlDsa 中的密钥检索与 HSM 签名代码 -->
+            <plugin>
+                <groupId>org.codehaus.mojo</groupId>
+                <artifactId>build-helper-maven-plugin</artifactId>
+                <version>3.9.0</version>
+                <executions>
+                    <execution>
+                        <id>add-chapter5-source</id>
+                        <phase>generate-sources</phase>
+                        <goals>
+                            <goal>add-source</goal>
+                        </goals>
+                        <configuration>
+                            <sources>
+                                <source>${project.basedir}/../src/main/java</source>
+                            </sources>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
+
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-compiler-plugin</artifactId>
+                <version>3.16.0</version>
+                <configuration>
+                    <release>25</release>
+                </configuration>
+            </plugin>
+
+            <!-- 将 SDK 与 Bouncy Castle 静态打包进同一个可执行 Jar -->
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-shade-plugin</artifactId>
+                <version>3.6.2</version>
+                <executions>
+                    <execution>
+                        <phase>package</phase>
+                        <goals>
+                            <goal>shade</goal>
+                        </goals>
+                        <configuration>
+                            <createDependencyReducedPom>false</createDependencyReducedPom>
+                            <finalName>cloudhsm-ml-dsa-cms</finalName>
+                            <transformers>
+                                <transformer implementation="org.apache.maven.plugins.shade.resource.ManifestResourceTransformer">
+                                    <mainClass>com.example.cloudhsm.mldsa.cms.CmsDemo</mainClass>
+                                    <manifestEntries>
+                                        <!-- SDK 通过 System.load 加载本地库，JDK 25 要求显式授权（JEP 472），否则打印告警 -->
+                                        <Enable-Native-Access>ALL-UNNAMED</Enable-Native-Access>
+                                    </manifestEntries>
+                                </transformer>
+                            </transformers>
+                            <filters>
+                                <!-- SDK Jar 与 Bouncy Castle Jar 都带有签名文件，合并后签名失效，必须剔除；清单文件由上方 transformer 重新生成 -->
+                                <filter>
+                                    <artifact>*:*</artifact>
+                                    <excludes>
+                                        <exclude>META-INF/MANIFEST.MF</exclude>
+                                        <exclude>META-INF/*.SF</exclude>
+                                        <exclude>META-INF/*.DSA</exclude>
+                                        <exclude>META-INF/*.RSA</exclude>
+                                        <!-- Bouncy Castle 各 Jar 的模块描述与 OSGi 清单不适用于合并后的 Jar -->
+                                        <exclude>META-INF/versions/9/module-info.class</exclude>
+                                        <exclude>META-INF/versions/9/OSGI-INF/MANIFEST.MF</exclude>
+                                    </excludes>
+                                </filter>
+                            </filters>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
+        </plugins>
+    </build>
+</project>

@@ -1221,7 +1221,525 @@ Java 生成的签名同样可以用第四章第 6 节的 OpenSSL 3.5.5 命令来
 
 ## 六、封装 PKCS#7
 
+### 1、PKCS7和CMS是什么，区别是什么
 
+第四章与第五章生成的是 3309 字节的裸签名值，其中只有签名运算的结果，不包含签名者身份、签名算法、摘要算法和签名时间等信息，验签方必须通过额外的约定获取这些信息。在 OTA 固件分发、代码签名、电子邮件签名等场景中，通常把签名值、签名者证书和签名属性按标准格式封装在同一个文件中，这一格式就是 PKCS#7 及其后续标准 CMS。
+
+PKCS#7（Public-Key Cryptography Standards #7）是 RSA 实验室制定的公钥密码学标准系列中的第 7 号标准。其 1.5 版本于 1993 年 11 月以 RSA 实验室技术说明的形式发布，1998 年收录为 RFC 2315，该 RFC 属于信息类文档，并非 IETF 标准。此后 IETF 接手维护，并将其命名为 CMS（Cryptographic Message Syntax，密码消息语法）。RFC 2630（1999 年）是第一个 CMS 标准，后续经 RFC 3369、RFC 3852 修订，当前版本是 2009 年发布的 RFC 5652，属于互联网标准 STD 70。
+
+CMS 由 PKCS#7 1.5 派生，并尽可能保持向下兼容。二者的主要区别如下：
+
+| 对比 | PKCS#7 v1.5（RFC 2315） | CMS（RFC 5652） |
+| --- | --- | --- |
+| 制定与维护方 | RSA 实验室，已停止演进 | IETF，持续以新 RFC 扩展 |
+| 被签名内容的语法 | `content [0] EXPLICIT ANY DEFINED BY contentType`，类型随内容变化 | `eContent [0] EXPLICIT OCTET STRING`，统一为字节串 |
+| 签名者标识 | 只能使用签发者名称加证书序列号（issuerAndSerialNumber） | 增加主题密钥标识符（subjectKeyIdentifier） |
+| 内容类型 | data、signedData、envelopedData、signedAndEnvelopedData、digestedData、encryptedData | 去掉 signedAndEnvelopedData，增加 authenticatedData，并提供扩展机制 |
+| 加密消息的密钥管理 | 只支持密钥传输（key transport） | 增加密钥协商、预先分发的密钥加密密钥、口令等方式 |
+| 算法规范 | 算法写在标准正文中 | 自 RFC 3369 起协议与算法分离，新算法以独立 RFC 补充，例如 ML-DSA 对应 RFC 9882 |
+
+在签名场景下，当被签名内容为 data 类型（即任意字节串）时，二者的编码结果兼容。CMS 沿用了 PKCS#7 的对象标识符（OID），例如 SignedData 的内容类型 OID 仍为 `1.2.840.113549.1.7.2`，OpenSSL 将其显示为 `pkcs7-signedData`；文件扩展名也沿用 `.p7s`（分离式签名）、`.p7m`（包含内容的签名或加密消息）、`.p7b`（证书集合）。因此，业界经常将 PKCS#7 与 CMS 两个名称混用。
+
+但是对 ML-DSA 而言，需要明确区分这两个名称：
+
+- RFC 9882 定义的是 ML-DSA 在 CMS 中的使用规则，没有针对 PKCS#7 1.5 的规范；
+- 密码库中的 PKCS#7 与 CMS 往往是两套独立的实现。本文实测，OpenSSL 3.5.5 的 `openssl cms` 命令可以校验 ML-DSA 签名，而基于旧版 PKCS#7 接口的 `openssl smime` 命令对同一文件验签失败，详见本章第 4 节。
+
+所以，本章标题沿用 PKCS#7 这一习惯称呼，正文统一使用 CMS SignedData。在选择签名方与设备端的密码库时，须确认其 CMS 实现支持 RFC 9882。下一节介绍 CMS SignedData 的封装结构。
+
+### 2、CMS封装结构是什么、ML-DSA的封装格式是什么
+
+CMS 在最外层使用 ContentInfo 结构标识内容类型，签名场景的内容类型为 SignedData。SignedData 中可以有多个签名者，每个签名者对应一个 SignerInfo。整体结构如下：
+
+```shell
+ContentInfo
+├── contentType                  1.2.840.113549.1.7.2（signedData）
+└── content [0]                  SignedData
+    ├── version
+    ├── digestAlgorithms         所有签名者使用的摘要算法集合
+    ├── encapContentInfo         被签名的内容
+    │   ├── eContentType         1.2.840.113549.1.7.1（data）
+    │   └── eContent [0]         内容本身，分离式签名时省略
+    ├── certificates [0]         签名证书及证书链，可选
+    ├── crls [1]                 证书吊销列表，可选
+    └── signerInfos              每个签名者一个 SignerInfo
+        └── SignerInfo
+            ├── version
+            ├── sid              签名者标识：签发者名称加序列号，或主题密钥标识符
+            ├── digestAlgorithm  内容摘要算法
+            ├── signedAttrs [0]  签名属性，可选
+            ├── signatureAlgorithm
+            ├── signature        签名值
+            └── unsignedAttrs [1] 非签名属性，可选
+```
+
+根据 `eContent` 是否存在，CMS 签名分为两种形式：封装式签名把内容放入 `eContent`，签名文件中同时包含内容和签名；分离式签名（Detached Signature）省略 `eContent`，内容与签名文件分开存放。OTA 固件包体积较大，并且设备通常需要直接读取固件文件，因此本文采用分离式签名，生成 `firmware.bin` 与 `firmware.p7s` 两个文件。
+
+RFC 5652 第 5.4 节规定了两种签名计算方式，区别在于 SignerInfo 中是否包含签名属性 `signedAttrs`：
+
+- 不包含签名属性时，签名直接覆盖被签名的内容。对于纯 ML-DSA 而言，这意味着整个固件文件都要交给签名算法，大文件必须采用第二章第 4 节的 external μ 方式；
+- 包含签名属性时，签名方先用 `digestAlgorithm` 对内容计算摘要，将摘要写入 message-digest 属性，再对签名属性的完整 DER 编码做签名。DER 编码时使用 `SET OF` 的通用标签 `0x31`，而不是最终报文中隐式标签 `[0]` 对应的 `0xA0`。验签方重新计算内容摘要并与 message-digest 属性比较，再校验签名。
+
+RFC 9882 推荐使用签名属性。采用签名属性时，大文件的签名流程如下：
+
+```shell
+firmware.bin（300 MB）
+    │  在应用服务器本地以流式方式计算 SHA-512
+    ▼
+签名属性：content-type、signing-time、message-digest（64 字节）、CMSAlgorithmProtection
+    │  DER 编码（本文实测为 183 字节）
+    ▼
+CloudHSM 以 raw 模式执行纯 ML-DSA 签名
+    │
+    ▼
+signature（3309 字节）写入 SignerInfo
+```
+
+RFC 9882 对 ML-DSA 在 CMS 中的封装格式规定如下，表中“本文取值”一列是本章示例采用的配置：
+
+| 字段 | RFC 9882 规定 | 本文取值 |
+| --- | --- | --- |
+| signatureAlgorithm | 必须为 `id-ml-dsa-44`、`id-ml-dsa-65`、`id-ml-dsa-87` 之一，parameters 字段必须省略 | `id-ml-dsa-65`（`2.16.840.1.101.3.4.3.18`） |
+| 签名模式 | 只使用纯 ML-DSA，不定义 HashML-DSA；上下文字符串为空 | 纯 ML-DSA，空上下文 |
+| digestAlgorithm | 必须支持 SHA-512，应当支持 SHAKE256；ML-DSA-65 可选 SHA-384、SHA-512、SHA3-384、SHA3-512、SHAKE256；parameters 字段必须省略 | SHA-512（`2.16.840.1.101.3.4.2.3`） |
+| signedAttrs | 推荐使用，使用时至少包含 content-type 与 message-digest；应当包含 RFC 6211 定义的 CMSAlgorithmProtection 属性，防止算法替换攻击 | content-type、signing-time、message-digest、CMSAlgorithmProtection |
+| 不使用 signedAttrs 时 | 签名覆盖完整内容；digestAlgorithm 仍须填写 SHA-512，验签方忽略该字段 | 不采用 |
+
+关于摘要算法，需要注意以下两点：
+
+- 摘要算法的强度会限制整体签名强度。ML-DSA-65 的碰撞强度参数 λ 为 192 位，要求摘要输出不少于 384 位，因此 RFC 9882 没有为 ML-DSA-65 列出 SHA-256，验签方可以拒绝这类组合。基于 ECDSA P-256 的现有 PKCS#7 代码通常使用 SHA-256，迁移时必须同时修改摘要算法；
+- CMS 层的 SHA-512 与 ML-DSA 内部的 SHAKE256 属于两个层次。前者对固件内容计算摘要并写入签名属性，后者是 ML-DSA 算法对签名属性计算 μ 时使用的哈希函数。
+
+签名属性只有一二百字节，远小于 HSM 在 raw 模式下 12636 字节的上限，因此直接以 raw 模式交给 HSM 签名即可，不需要计算 external μ。RFC 9882 第 5 节也允许对 DER 编码的签名属性计算 external μ 后再交给 HSM，但在签名属性场景下收益有限。
+
+CMS SignedData 与第四章、第五章的独立签名文件对比如下：
+
+| 对比 | 独立签名文件（第四章、第五章） | CMS SignedData（本章） |
+| --- | --- | --- |
+| 签名文件内容 | 签名值 | 签名值、签名证书、签名属性、算法标识 |
+| 签名者与算法信息 | 需要在签名文件之外约定 | 签名文件自描述 |
+| 发送给 HSM 的数据 | 完整文件（raw）或 64 字节的 μ | 183 字节的签名属性 |
+| 签名方对大文件的处理 | 使用公钥与 SHAKE256 计算 μ | 计算 SHA-512 摘要 |
+| 验签方对大文件的处理 | 纯 ML-DSA 验签需处理整个文件，JDK 25 实测需要约 4 到 5 倍文件大小的堆内存 | 流式计算 SHA-512，再对签名属性验签，实测 256 MB 堆内存可以校验 300 MB 文件 |
+| 签名文件大小 | 3309 字节 | 本文实测 9308 字节，其中签名证书 5619 字节 |
+
+封装格式明确后，下一节使用 JCE Provider SDK 生成符合 RFC 9882 的 CMS 签名。
+
+### 3、如何用JCE Provider SDK实现CMS
+
+#### (1) 引入 Bouncy Castle 组装 CMS 结构
+
+> 本节涉及的代码：`cms/pom.xml`，以及 `cms/src/main/java/com/example/cloudhsm/mldsa/cms/HsmMlDsaContentSigner.java`。
+
+JCE Provider SDK 5 只提供 `ML-DSA`、`ML-DSA-EXTERNAL-MU` 等签名原语，SDK 的 Jar 包中没有生成 CMS 的类；JDK 也没有公开的 CMS API，`sun.security.pkcs` 包属于 JDK 内部实现，不适合在业务代码中使用。因此本章使用 Bouncy Castle 的 `bcpkix` 库组装 X.509 证书与 CMS 结构，签名运算仍由 CloudHSM 完成。
+
+为了不让第五章的程序引入 Bouncy Castle，本章代码放在仓库的 `cms` 子目录中，作为独立的 Maven 项目构建，生成独立的 Jar 包。第五章仓库根目录的 `pom.xml` 与 `target/cloudhsm-ml-dsa.jar` 保持不变。本章代码复用第五章 `CloudHsmMlDsa.java` 中的密钥检索与 HSM 签名方法，`cms/pom.xml` 通过 `build-helper-maven-plugin` 将第五章的源码目录 `../src/main/java` 一并加入编译，不需要复制代码，也不需要先安装第五章的构建产物。项目结构如下：
+
+```shell
+cloudhsm-pqc-ml-dsa
+├── pom.xml                          # 第五章，不依赖 Bouncy Castle
+├── src/main/java/com/example/cloudhsm/mldsa
+│   └── ...                          # 第五章源码，被第六章复用
+└── cms
+    ├── pom.xml                      # 第六章，依赖 Bouncy Castle
+    └── src/main/java/com/example/cloudhsm/mldsa/cms
+        ├── CmsDemo.java             # 命令行入口，子命令 gen-cert、cms-sign、cms-verify
+        ├── HsmMlDsaContentSigner.java  # Bouncy Castle 的 ContentSigner，签名委托给 CloudHSM
+        ├── CmsSigner.java           # 签发证书、生成分离式 CMS 签名
+        ├── CmsVerifier.java         # 设备端离线校验 CMS 签名，不连接 CloudHSM
+        └── CertificatePem.java      # 读写 PEM 格式的证书文件
+```
+
+与第五章的 `pom.xml` 相比，`cms/pom.xml` 有以下几处不同：
+
+- 增加 `bcpkix-jdk18on` 依赖，版本由属性 `bouncycastle.version` 指定为 `1.87`，该依赖会传递引入 `bcprov-jdk18on` 与 `bcutil-jdk18on`；
+- 增加 `build-helper-maven-plugin`，在 `generate-sources` 阶段加入第五章的源码目录；
+- `maven-shade-plugin` 的产物名为 `cloudhsm-ml-dsa-cms`，入口类为 `CmsDemo`。Bouncy Castle 的 Jar 包同样带有签名文件，剔除 `META-INF/*.SF` 等文件的配置对其同样生效；此外还剔除了 Bouncy Castle 各 Jar 包自带的 `module-info.class` 与 OSGi 清单，二者不适用于合并后的 Jar 包。
+
+新增的依赖如下：
+
+```xml
+<dependency>
+    <groupId>org.bouncycastle</groupId>
+    <artifactId>bcpkix-jdk18on</artifactId>
+    <version>${bouncycastle.version}</version>
+</dependency>
+```
+
+`cms/pom.xml` 保留了第五章安装 JCE Provider SDK 的 `maven-install-plugin` 配置，因此在全新的开发机上同样需要先执行一次 `mvn validate`。如果已经按第五章第 1 节完成过构建，可以省略该步骤。在 `cms` 目录下执行如下命令：
+
+```shell
+cd <仓库目录>/cms
+mvn -B validate | grep -E "BUILD"
+mvn -B clean package | grep -E "Source directory|Building jar|BUILD"
+ls -lh target/cloudhsm-ml-dsa-cms.jar
+```
+
+返回结果如下：
+
+```shell
+[INFO] BUILD SUCCESS
+[INFO] Source directory: /home/ubuntu/environment/cloudhsm/cloudhsm-pqc-ml-dsa/cms/../src/main/java added.
+[INFO] Building jar: /home/ubuntu/environment/cloudhsm/cloudhsm-pqc-ml-dsa/cms/target/cloudhsm-pqc-ml-dsa-cms-1.0.0.jar
+[INFO] BUILD SUCCESS
+-rw-rw-r-- 1 ubuntu ubuntu 19M Dec 12 14:45 target/cloudhsm-ml-dsa-cms.jar
+```
+
+回显中的 `Source directory ... added` 表示第五章的源码目录已加入编译。`cloudhsm-ml-dsa-cms.jar` 约 19 MB，其中包含 JCE Provider SDK 与 Bouncy Castle；第五章的 `cloudhsm-ml-dsa.jar` 仍约为 11 MB，不包含 Bouncy Castle 的任何类。
+
+Bouncy Castle 与 CloudHSM 之间通过 `ContentSigner` 接口衔接：Bouncy Castle 把待签名的字节写入 `getOutputStream()` 返回的输出流，再调用 `getSignature()` 获取签名值。`HsmMlDsaContentSigner` 在 `getSignature()` 中调用第五章的 `CloudHsmMlDsa.sign()`，以 `ML-DSA` 算法名（raw 模式）将这些字节交给 HSM。核心代码如下：
+
+```java
+public HsmMlDsaContentSigner(PrivateKey privateKey, String parameterSet) {
+    this.privateKey = privateKey;
+    // RFC 9881 与 RFC 9882 规定 ML-DSA 的 AlgorithmIdentifier 不带 parameters 字段
+    this.algorithmIdentifier = new AlgorithmIdentifier(oid(parameterSet));
+}
+
+@Override
+public OutputStream getOutputStream() {
+    return buffer;
+}
+
+@Override
+public byte[] getSignature() {
+    byte[] toBeSigned = buffer.toByteArray();
+    buffer.reset();
+    return CloudHsmMlDsa.sign(CloudHsmMlDsa.PURE, privateKey, toBeSigned);
+}
+```
+
+签发证书时写入输出流的是 TBSCertificate（证书中待签名的部分），生成 CMS 时写入的是 DER 编码的签名属性，二者都只有几 KB 以内。固件文件的 SHA-512 摘要由 Bouncy Castle 调用 JDK 的 SUN Provider 在本地计算，固件内容不会发送给 HSM。
+
+依赖与签名适配完成后，下面签发签名证书。
+
+#### (2) 使用 HSM 内的 ML-DSA 私钥签发签名证书
+
+> 本节涉及的代码：`cms/src/main/java/com/example/cloudhsm/mldsa/cms/CmsSigner.java` 中的 `createSelfSignedCertificate()` 方法，由 `CmsDemo.java` 的 `gen-cert` 子命令调用。
+
+SignerInfo 通过签发者名称加序列号或主题密钥标识符定位签名证书，OpenSSL 的 `openssl cms -verify` 也需要从 X.509 证书中获取公钥，不能直接使用 PEM 格式的裸公钥。因此生成 CMS 之前，需要先为第五章生成的 `java-ml-dsa-65-public` 公钥签发证书。
+
+本节为了简化演示，用 HSM 内的 `java-ml-dsa-65-private` 私钥签发自签名证书，该证书同时作为 CMS 的签名证书和设备端预置的信任锚。证书的主要扩展如下：
+
+```java
+builder.addExtension(Extension.basicConstraints, true, new BasicConstraints(false));
+builder.addExtension(Extension.keyUsage, true, new KeyUsage(KeyUsage.digitalSignature));
+builder.addExtension(Extension.extendedKeyUsage, false, new ExtendedKeyUsage(KeyPurposeId.id_kp_codeSigning));
+builder.addExtension(Extension.subjectKeyIdentifier, false, extensionUtils.createSubjectKeyIdentifier(spki));
+
+// TBSCertificate 的 DER 编码交给 HSM 做纯 ML-DSA 签名
+return builder.build(new HsmMlDsaContentSigner(privateKey, parameterSetOf(spki)));
+```
+
+证书不是 CA 证书，只允许数字签名，扩展密钥用途为代码签名（codeSigning）。执行如下命令：
+
+```shell
+export CMS_JAR=<仓库目录>/cms/target/cloudhsm-ml-dsa-cms.jar
+mkdir -p ~/mldsa-cms-test && cd ~/mldsa-cms-test
+
+java -jar $CMS_JAR gen-cert \
+    --private-label java-ml-dsa-65-private \
+    --public-label java-ml-dsa-65-public \
+    --subject "CN=OTA Firmware Signer ML-DSA-65,O=Example Corp,C=CN" \
+    --days 3650 \
+    --cert-path ota-signer.pem
+```
+
+返回结果如下：
+
+```shell
+证书已生成: ota-signer.pem，DER 长度: 5619 字节
+主题: CN=OTA Firmware Signer ML-DSA-65,O=Example Corp,C=CN，有效期至: 2036-12-09T14:19:23Z
+```
+
+证书长度为 5619 字节，其中 1952 字节的公钥与 3309 字节的签名占了绝大部分。
+
+注意：生产环境不建议使用自签名的签名证书作为设备信任锚。推荐的做法是由离线保管的 ML-DSA 根 CA 签发 OTA 签名证书，设备只预置根 CA 证书，签名证书到期或泄露时可以更换而不必修改设备中的信任锚。根 CA 私钥同样可以生成在 CloudHSM 中，也可以使用支持 ML-DSA 的 AWS Private CA。
+
+签名证书生成后，接下来对固件文件生成 CMS 签名。
+
+#### (3) 对固件文件生成分离式 CMS 签名
+
+> 本节涉及的代码：`cms/src/main/java/com/example/cloudhsm/mldsa/cms/CmsSigner.java` 中的 `signDetached()` 方法，由 `CmsDemo.java` 的 `cms-sign` 子命令调用。
+
+`signDetached()` 使用 Bouncy Castle 的 `CMSSignedDataGenerator` 生成 SignedData。Bouncy Castle 默认生成 content-type、signing-time、message-digest、CMSAlgorithmProtection 四个签名属性，满足上一节 RFC 9882 的要求。代码如下：
+
+```java
+// RFC 9882：SHA-512 必须支持，且 parameters 字段必须省略
+AlgorithmIdentifier sha512 = new AlgorithmIdentifier(NISTObjectIdentifiers.id_sha512);
+
+SignerInfoGenerator signerInfoGenerator = new SignerInfoGeneratorBuilder(
+        new JcaDigestCalculatorProviderBuilder().setProvider("SUN").build())
+        .setContentDigest(sha512)
+        .build(new HsmMlDsaContentSigner(privateKey, parameterSet), certificate);
+
+CMSSignedDataGenerator generator = new CMSSignedDataGenerator();
+generator.addSignerInfoGenerator(signerInfoGenerator);
+generator.addCertificates(new CollectionStore<>(List.of(certificate)));
+
+// 第二个参数为 false：不把原始文件封装进 CMS，生成分离式签名
+return generator.generate(new CMSProcessableFile(dataPath.toFile()), false);
+```
+
+其中 `setContentDigest()` 显式指定内容摘要算法为 SHA-512，并且构造 `AlgorithmIdentifier` 时不传入参数，确保 parameters 字段被省略。`CMSProcessableFile` 以流式方式读取文件，不会将整个文件加载到内存。执行如下命令，对 300 MB 的测试文件生成签名：
+
+```shell
+head -c 300M /dev/urandom > firmware.bin
+
+java -jar $CMS_JAR cms-sign \
+    --private-label java-ml-dsa-65-private \
+    --cert-path ota-signer.pem \
+    --data-path firmware.bin \
+    --cms-path firmware.p7s
+```
+
+返回结果如下：
+
+```shell
+CMS 签名成功，数据长度: 314572800 字节，CMS 长度: 9308 字节
+```
+
+`firmware.p7s` 为 DER 编码的 CMS 文件，大小与固件文件无关。下面查看其内部结构。
+
+#### (4) 查看 CMS 封装结构
+
+ASN.1 结构解析不涉及 ML-DSA 运算，使用 Ubuntu 22.04 自带的 OpenSSL 3.0.2 即可完成。执行如下命令，查看 SignedData 的第一层字段：
+
+```shell
+openssl asn1parse -inform DER -in firmware.p7s -i | grep -E 'd=[0-3] '
+```
+
+返回结果如下：
+
+```shell
+    0:d=0  hl=4 l=9304 cons: SEQUENCE          
+    4:d=1  hl=2 l=   9 prim:  OBJECT            :pkcs7-signedData
+   15:d=1  hl=4 l=9289 cons:  cont [ 0 ]        
+   19:d=2  hl=4 l=9285 cons:   SEQUENCE          
+   23:d=3  hl=2 l=   1 prim:    INTEGER           :01
+   26:d=3  hl=2 l=  13 cons:    SET               
+   41:d=3  hl=2 l=  11 cons:    SEQUENCE          
+   54:d=3  hl=4 l=5619 cons:    cont [ 0 ]        
+ 5677:d=3  hl=4 l=3627 cons:    SET               
+```
+
+各行依次对应上一节结构图中的 ContentInfo、SignedData 的 version、digestAlgorithms、encapContentInfo、certificates 与 signerInfos。encapContentInfo 只有 11 字节，只包含 eContentType，说明这是一个分离式签名；certificates 中的签名证书为 5619 字节。
+
+执行如下命令，查看 signerInfos 部分，长度较大的十六进制内容只保留开头：
+
+```shell
+openssl asn1parse -inform DER -in firmware.p7s -i | awk '/d=3 .*SET/{n++} n==2' | cut -c1-100
+```
+
+返回结果如下：
+
+```shell
+ 5677:d=3  hl=4 l=3627 cons:    SET               
+ 5681:d=4  hl=4 l=3623 cons:     SEQUENCE          
+ 5685:d=5  hl=2 l=   1 prim:      INTEGER           :01
+ 5688:d=5  hl=2 l=  96 cons:      SEQUENCE          
+ 5690:d=6  hl=2 l=  76 cons:       SEQUENCE          
+ 5692:d=7  hl=2 l=  38 cons:        SET               
+ 5694:d=8  hl=2 l=  36 cons:         SEQUENCE          
+ 5696:d=9  hl=2 l=   3 prim:          OBJECT            :commonName
+ 5701:d=9  hl=2 l=  29 prim:          UTF8STRING        :OTA Firmware Signer ML-DSA-65
+ 5732:d=7  hl=2 l=  21 cons:        SET               
+ 5734:d=8  hl=2 l=  19 cons:         SEQUENCE          
+ 5736:d=9  hl=2 l=   3 prim:          OBJECT            :organizationName
+ 5741:d=9  hl=2 l=  12 prim:          UTF8STRING        :Example Corp
+ 5755:d=7  hl=2 l=  11 cons:        SET               
+ 5757:d=8  hl=2 l=   9 cons:         SEQUENCE          
+ 5759:d=9  hl=2 l=   3 prim:          OBJECT            :countryName
+ 5764:d=9  hl=2 l=   2 prim:          PRINTABLESTRING   :CN
+ 5768:d=6  hl=2 l=  16 prim:       INTEGER           :4D4AE711E40E13AA231F74B1CA5FB2C5
+ 5786:d=5  hl=2 l=  11 cons:      SEQUENCE          
+ 5788:d=6  hl=2 l=   9 prim:       OBJECT            :sha512
+ 5799:d=5  hl=3 l= 180 cons:      cont [ 0 ]        
+ 5802:d=6  hl=2 l=  24 cons:       SEQUENCE          
+ 5804:d=7  hl=2 l=   9 prim:        OBJECT            :contentType
+ 5815:d=7  hl=2 l=  11 cons:        SET               
+ 5817:d=8  hl=2 l=   9 prim:         OBJECT            :pkcs7-data
+ 5828:d=6  hl=2 l=  28 cons:       SEQUENCE          
+ 5830:d=7  hl=2 l=   9 prim:        OBJECT            :signingTime
+ 5841:d=7  hl=2 l=  15 cons:        SET               
+ 5843:d=8  hl=2 l=  13 prim:         UTCTIME           :261212141929Z
+ 5858:d=6  hl=2 l=  41 cons:       SEQUENCE          
+ 5860:d=7  hl=2 l=   9 prim:        OBJECT            :1.2.840.113549.1.9.52
+ 5871:d=7  hl=2 l=  28 cons:        SET               
+ 5873:d=8  hl=2 l=  26 cons:         SEQUENCE          
+ 5875:d=9  hl=2 l=  11 cons:          SEQUENCE          
+ 5877:d=10 hl=2 l=   9 prim:           OBJECT            :sha512
+ 5888:d=9  hl=2 l=  11 cons:          cont [ 1 ]        
+ 5890:d=10 hl=2 l=   9 prim:           OBJECT            :2.16.840.1.101.3.4.3.18
+ 5901:d=6  hl=2 l=  79 cons:       SEQUENCE          
+ 5903:d=7  hl=2 l=   9 prim:        OBJECT            :messageDigest
+ 5914:d=7  hl=2 l=  66 cons:        SET               
+ 5916:d=8  hl=2 l=  64 prim:         OCTET STRING      [HEX DUMP]:816C98775E95F618C00441E7003DBFC841
+ 5982:d=5  hl=2 l=  11 cons:      SEQUENCE          
+ 5984:d=6  hl=2 l=   9 prim:       OBJECT            :2.16.840.1.101.3.4.3.18
+ 5995:d=5  hl=4 l=3309 prim:      OCTET STRING      [HEX DUMP]:9D3BEC384725B1BB2FA9C1F8D2A02714F0882
+```
+
+对照上一节 RFC 9882 的规定，可以确认以下几点：
+
+- SignerInfo 的 version 为 1，sid 使用签名证书的签发者名称加序列号；
+- digestAlgorithm 为 `sha512`，所在 SEQUENCE 长度为 11 字节，只包含 9 字节的 OID，说明 parameters 字段已省略；
+- signedAttrs（`cont [ 0 ]`）共 183 字节，即 3 字节的标签与长度加 180 字节的内容，HSM 实际签名的就是这部分数据；
+- `1.2.840.113549.1.9.52` 是 CMSAlgorithmProtection 属性，OpenSSL 3.0.2 不显示其名称。该属性在签名范围内再次记录了摘要算法 `sha512` 与签名算法 `id-ml-dsa-65`，用于防止算法替换；
+- messageDigest 为 64 字节的 SHA-512 摘要，与 `sha512sum firmware.bin` 的结果一致；
+- signatureAlgorithm 为 `2.16.840.1.101.3.4.3.18`（`id-ml-dsa-65`），同样不带 parameters 字段；signature 为 3309 字节的 ML-DSA-65 签名值。
+
+CMS 签名生成完毕，下一节在设备端校验该签名。
+
+### 4、终端设备如何校验CMS
+
+#### (1) 设备端校验流程
+
+设备端校验 CMS 签名有两个前提：设备中预置了受信任的证书（信任锚），本文为 `ota-signer.pem`，应保存在只读或受保护的存储区域；设备端的密码库支持 RFC 9882。设备收到 `firmware.bin` 与 `firmware.p7s` 后，按如下顺序校验：
+
+```shell
+解析 firmware.p7s，按 sid 在 certificates 中找到签名证书
+    │
+    ▼
+确认签名证书由预置信任锚签发，检查有效期、密钥用途与扩展密钥用途
+    │
+    ▼
+检查签名算法为 ML-DSA 且与证书公钥的参数集一致，摘要算法在 RFC 9882 允许的范围内
+    │
+    ▼
+流式计算 firmware.bin 的 SHA-512，与 message-digest 属性比较
+    │
+    ▼
+检查 content-type 与 CMSAlgorithmProtection 属性，对签名属性的 DER 编码做 ML-DSA 验签
+```
+
+任何一步失败都应拒绝安装固件。此外有两点需要在 CMS 之外设计：
+
+- CMS 签名本身不能防止回滚。攻击者可以把旧版本固件与其合法签名一起推送给设备，因此固件版本号应放在签名覆盖的范围内，例如写入固件头或增加自定义签名属性，由设备与当前版本比较；
+- 证书有效期检查依赖设备时钟。没有可靠时钟的设备需要另行确定有效期的检查方式。
+
+校验流程明确后，下面分别使用 OpenSSL 与 JDK 实现。
+
+#### (2) 使用 OpenSSL 3.5 校验
+
+与第四章第 6 节相同，本节在 Ubuntu 26.04 容器中使用其自带的 OpenSSL 3.5.5 模拟设备端，不连接 CloudHSM。执行如下命令，分别校验原始文件与第 150 MB 处改写了一个字节的文件：
+
+```shell
+cp firmware.bin firmware-bad.bin
+printf '\001' | dd of=firmware-bad.bin bs=1 seek=157286400 conv=notrunc 2>/dev/null
+
+docker run --rm -v "$PWD":/work -w /work ubuntu:26.04 bash -c "
+    apt-get update -qq >/dev/null 2>&1 && apt-get install -y -qq openssl >/dev/null 2>&1
+    openssl version
+    # 未改动的原始文件
+    openssl cms -verify -binary -inform DER -in firmware.p7s -content firmware.bin \
+        -CAfile ota-signer.pem -purpose codesign -out /dev/null
+    # 改动过一个字节的文件
+    openssl cms -verify -binary -inform DER -in firmware.p7s -content firmware-bad.bin \
+        -CAfile ota-signer.pem -purpose codesign -out /dev/null"
+```
+
+返回结果如下：
+
+```shell
+OpenSSL 3.5.5 27 Jan 2026 (Library: OpenSSL 3.5.5 27 Jan 2026)
+CMS Verification successful
+CMS Verification failure
+40A70DFEE9710000:error:1700009E:CMS routines:CMS_SignerInfo_verify_content:verification failure:../crypto/cms/cms_sd.c:1083:
+40A70DFEE9710000:error:1700006D:CMS routines:CMS_verify:content verify error:../crypto/cms/cms_smime.c:462:
+```
+
+原始文件校验成功，篡改后的文件因内容摘要与 message-digest 属性不一致而校验失败。各参数的含义如下：
+
+- `-binary`：按二进制处理内容，不做 MIME 文本的换行规范化，固件等二进制文件必须指定；
+- `-inform DER`：签名文件为 DER 编码；
+- `-content`：分离式签名的原始文件；
+- `-CAfile`：设备预置的信任锚证书；
+- `-purpose codesign`：按代码签名用途校验证书。`openssl cms` 默认按电子邮件签名用途校验，而本文证书的扩展密钥用途为 codeSigning，不指定该参数时报告 `unsuitable certificate purpose`；
+- `-out /dev/null`：丢弃输出的内容。分离式签名的输出就是 `-content` 指定的文件本身。
+
+作为对照，改用基于 PKCS#7 接口的 `openssl smime` 命令，以相同参数校验未改动的原始文件。执行如下命令：
+
+```shell
+docker run --rm -v "$PWD":/work -w /work ubuntu:26.04 bash -c "
+    apt-get update -qq >/dev/null 2>&1 && apt-get install -y -qq openssl >/dev/null 2>&1
+    openssl smime -verify -binary -inform DER -in firmware.p7s -content firmware.bin \
+        -CAfile ota-signer.pem -purpose codesign -out /dev/null"
+```
+
+返回结果如下：
+
+```shell
+Verification failure
+40B78A9EAE760000:error:030000ED:digital envelope routines:evp_pkey_signature_init:provider signature not supported:../crypto/evp/signature.c:809:ML-DSA-65 verify_init:
+40B78A9EAE760000:error:10800069:PKCS7 routines:PKCS7_signatureVerify:signature failure:../crypto/pkcs7/pk7_doit.c:1169:
+40B78A9EAE760000:error:10800069:PKCS7 routines:PKCS7_verify:signature failure:../crypto/pkcs7/pk7_smime.c:344:
+```
+
+OpenSSL 3.5.5 的 PKCS#7 接口不支持 ML-DSA 验签，这就是本章第 1 节强调区分 PKCS#7 与 CMS 的原因。设备端基于 OpenSSL 开发时，应调用 `CMS_verify()` 等 CMS 接口，而不是 `PKCS7_verify()`。Ubuntu 22.04 与 24.04 自带的 OpenSSL 3.0 不支持 ML-DSA，无法完成本节的校验，处理方法见第三章第 2 节。
+
+OpenSSL 的校验完成，下面使用 Java 实现相同的校验。
+
+#### (3) 使用 JDK 25 校验
+
+> 本节涉及的代码：`cms/src/main/java/com/example/cloudhsm/mldsa/cms/CmsVerifier.java` 中的 `verify()` 方法，由 `CmsDemo.java` 的 `cms-verify` 子命令调用。
+
+`CmsVerifier` 不加载 CloudHSM JCE Provider。Bouncy Castle 只负责解析 CMS 结构，SHA-512 摘要与 ML-DSA 验签都使用 JDK 25 内置的 SUN Provider。代码按照本节第 (1) 步的流程依次校验，核心部分如下：
+
+```java
+// 分离式签名：原始文件由验签方单独提供，并以流式方式参与摘要计算
+CMSSignedData cms = new CMSSignedData(new CMSProcessableFile(dataPath.toFile()), Files.readAllBytes(cmsPath));
+
+for (SignerInformation signer : cms.getSignerInfos().getSigners()) {
+    X509CertificateHolder signerCert = cms.getCertificates().getMatches(signer.getSID()).iterator().next();
+
+    // 1. 签名证书必须由设备预置的信任锚签发，且当前处于有效期内
+    boolean chained = signerCert.getIssuer().equals(anchorHolder.getSubject())
+            && signerCert.isSignatureValid(
+                    new JcaContentVerifierProviderBuilder().setProvider("SUN").build(anchor.getPublicKey()))
+            && signerCert.isValidOn(new Date());
+
+    // 2. 只接受 ML-DSA 签名，且与签名证书的参数集一致
+    String parameterSet = CmsSigner.parameterSetOf(signerCert.getSubjectPublicKeyInfo());
+    boolean algorithmMatched = signer.getEncryptionAlgOID().equals(HsmMlDsaContentSigner.oid(parameterSet).getId());
+
+    // 3. 重新计算文件摘要并与 message-digest 属性比较，再对签名属性做 ML-DSA 验签
+    boolean valid = signer.verify(new JcaSimpleSignerInfoVerifierBuilder().setProvider("SUN").build(signerCert));
+}
+```
+
+上述代码为便于阅读省略了异常处理与结果输出，完整实现见源文件。其中 `signer.verify()` 由 Bouncy Castle 完成 message-digest 比较、content-type 与 CMSAlgorithmProtection 属性检查，以及对签名属性的 ML-DSA 验签。分别校验原始文件与篡改后的文件，执行如下命令：
+
+```shell
+# 取消 CloudHSM User 的登录凭证，确认本操作完全脱离 CloudHSM
+unset HSM_USER HSM_PASSWORD
+
+java -Xmx256m -jar $CMS_JAR cms-verify \
+    --ca-cert-path ota-signer.pem \
+    --data-path firmware.bin \
+    --cms-path firmware.p7s
+
+java -Xmx256m -jar $CMS_JAR cms-verify \
+    --ca-cert-path ota-signer.pem \
+    --data-path firmware-bad.bin \
+    --cms-path firmware.p7s
+```
+
+返回结果如下：
+
+```shell
+签名证书: CN=OTA Firmware Signer ML-DSA-65,O=Example Corp,C=CN，参数集: ML-DSA-65
+摘要算法 OID: 2.16.840.1.101.3.4.2.3，签名算法 OID: 2.16.840.1.101.3.4.3.18
+验签结果: 签名有效
+签名证书: CN=OTA Firmware Signer ML-DSA-65,O=Example Corp,C=CN，参数集: ML-DSA-65
+摘要算法 OID: 2.16.840.1.101.3.4.2.3，签名算法 OID: 2.16.840.1.101.3.4.3.18
+校验失败原因: message-digest attribute value does not match calculated value
+验签结果: 签名无效
+```
+
+上述命令把 JVM 堆内存限制为 256 MB，仍然可以校验 300 MB 的固件文件。第五章第 7 节直接对 300 MB 文件做纯 ML-DSA 验签时，JDK 25 需要约 1536 MB 堆内存；而在 CMS 中，固件文件只参与流式的 SHA-512 计算，ML-DSA 验签的对象只有 183 字节的签名属性。对于内存受限的终端设备，这是使用带签名属性的 CMS 封装的主要收益之一。
+
+至此，本章完成了使用 CloudHSM 中的 ML-DSA 私钥生成 RFC 9882 格式的 CMS 签名，并分别使用 OpenSSL 3.5 与 JDK 25 在不连接 CloudHSM 的环境中完成校验。
 
 ## 七、参考文档
 
@@ -1240,6 +1758,22 @@ NIST FIPS 202，SHA-3 Standard: Permutation-Based Hash and Extendable-Output Fun
 RFC 9881，ML-DSA 在 X.509 公钥基础设施中的算法标识符（SubjectPublicKeyInfo 结构与禁用 HashML-DSA 的规定）
 
 [https://www.rfc-editor.org/rfc/rfc9881](https://www.rfc-editor.org/rfc/rfc9881)
+
+RFC 9882，ML-DSA 在密码消息语法（CMS）中的使用规范（签名属性、摘要算法与算法标识符的要求）
+
+[https://www.rfc-editor.org/rfc/rfc9882](https://www.rfc-editor.org/rfc/rfc9882)
+
+RFC 5652，Cryptographic Message Syntax (CMS)（STD 70，含与 PKCS#7 的演进关系及签名计算方法）
+
+[https://www.rfc-editor.org/rfc/rfc5652](https://www.rfc-editor.org/rfc/rfc5652)
+
+RFC 2315，PKCS #7: Cryptographic Message Syntax Version 1.5
+
+[https://www.rfc-editor.org/rfc/rfc2315](https://www.rfc-editor.org/rfc/rfc2315)
+
+RFC 6211，CMS 算法标识符保护属性（CMSAlgorithmProtection）
+
+[https://www.rfc-editor.org/rfc/rfc6211](https://www.rfc-editor.org/rfc/rfc6211)
 
 AWS CloudHSM 官方文档：Client SDK 5 与 HSM 机型的兼容性
 
@@ -1328,6 +1862,14 @@ OpenJDK JEP 472：为限制使用 JNI 做准备（Enable-Native-Access 清单项
 OpenSSL 3.5 发布说明（内置 ML-DSA、ML-KEM、SLH-DSA）
 
 [https://openssl-library.org/news/openssl-3.5-notes/](https://openssl-library.org/news/openssl-3.5-notes/)
+
+OpenSSL 3.5 `openssl cms` 命令手册（含 `-verify`、`-binary`、`-purpose` 等参数）
+
+[https://docs.openssl.org/3.5/man1/openssl-cms/](https://docs.openssl.org/3.5/man1/openssl-cms/)
+
+Bouncy Castle Java 版本下载与发布说明
+
+[https://www.bouncycastle.org/download/bouncy-castle-java/](https://www.bouncycastle.org/download/bouncy-castle-java/)
 
 Ubuntu 各版本 OpenSSL 软件包发布记录（Launchpad）
 
