@@ -46,11 +46,11 @@ ML-DSA 的私钥长度为 FIPS 204 规定的完整编码格式，也是 CloudHSM
 
 改用 ML-DSA 后，固件包中携带的签名、设备中预置的验签公钥以及证书链的体积都会相应增大，在设备存储空间或传输带宽受限的场景下需要提前评估。
 
-下面转向使用 CloudHSM CLI 生成 ML-DSA 密钥。
+密钥与签名的体积确定后，下面分析大文件签名的计算方案。
 
 ### 4、大文件签名计算方案选择
 
-#### (1) 对大文件做 SHA 摘要的方式不满足 MS-DLA 标准
+#### (1) 对大文件做 SHA 摘要的方式不满足 ML-DSA 标准
 
 对小文件做签名时候，可以直接把整个文件用 `raw` 模式通过网络传给 CloudHSM，但此时单次签名的数据长度存在上限。本文实测 ML-DSA-65 密钥在 `raw` 模式下最多可以签名 12636 字节的数据，数据达到 12637 字节时，CLI 返回 `An error occurred while signing`，CLI 日志 `/opt/cloudhsm/run/cloudhsm-cli.log` 中记录的固件错误如下：
 
@@ -68,12 +68,12 @@ FIPS 204 中定义了两种方式，一种是外部 μ（External μ），另一
 
 SHAKE256 是 NIST 在 FIPS 202 标准（2015 年）中定义的一种可扩展输出函数（XOF，全称 Extendable-Output Function），属于 SHA-3 家族，底层采用 Keccak 海绵结构（Sponge Construction）。SHAKE256 的输出长度由调用方指定，可以是 32 字节、64 字节，也可以是任意更长的字节流。输出 64 字节就是 512 位（64 × 8 = 512），因此 FIPS 204 规定的 64 字节输出已经满足强度要求。
 
-预哈希变体 HashML-DSA 可使用不同的域分隔符，但 CloudHSM 目前不支持，此外 RFC 9881 标准也禁止在 X.509 证书中使用 HashML-DSA。因此，目前在 CloudHSM 上完成 ML-SDA 签名时候，必须选择 external mu 算法，并严格遵循 CloudHSM 的计算要求。 
+预哈希变体 HashML-DSA 可使用不同的域分隔符，但 CloudHSM 目前不支持，此外 RFC 9881 标准也禁止在 X.509 证书中使用 HashML-DSA。因此，目前在 CloudHSM 上完成 ML-DSA 签名时候，必须选择 external mu 算法，并严格遵循 CloudHSM 的计算要求。 
 
 汇总处理文件做法如下：
 
 | 对比 | raw 直接签名 | external mu | 应用层先哈希再签名 |
-| --- | --- | --- | --- | --- |
+| --- | --- | --- | --- |
 | 传给 CloudHSM 的数据 | 完整文件 | 64 字节的 μ | 文件的 SHA-256 等摘要 |
 | 文件大小限制 | 本文实测 12636 字节 | 无 | 无 |
 | 签名对象 | 文件本身 | 文件本身 | 摘要值，而非文件本身 |
@@ -110,15 +110,15 @@ base64 -w0 firmware.mu; echo
 
 上述命令按照前文公式依次完成以下工作：
 
-- `openssl asn1parse -strparse 17` 从 PEM 公钥中取出 1952 字节的原始公钥。偏移量 17 即本章第 3 节 `asn1parse` 回显中 BIT STRING 所在的位置，ML-DSA-44、ML-DSA-65、ML-DSA-87 三个参数集的公钥文件中该偏移量相同；
+- `openssl asn1parse -strparse 17` 从 PEM 公钥中取出 1952 字节的原始公钥。偏移量 17 即第四章第 3 节 `asn1parse` 回显中 BIT STRING 所在的位置，ML-DSA-44、ML-DSA-65、ML-DSA-87 三个参数集的公钥文件中该偏移量相同；
 - 第一个 `openssl dgst -shake256 -xoflen 64` 计算公钥的 64 字节哈希值 tr；
 - `printf '\000\000'` 输出域分隔符 `0x00` 和上下文长度 `0x00`，表示纯 ML-DSA 模式且上下文为空。签名方与验签方使用的上下文必须一致；
 - `cat firmware.bin` 以流式方式读入文件，不会把 300 MB 文件整体加载到内存；
 - 最后一个 `openssl dgst -shake256 -xoflen 64` 对以上拼接结果计算 64 字节的 μ。
 
-以上例子中，生成的的 external mu 文件是二进制格式，但为了方面在命令上打印查看，最后一步用 base64 编码输出查看，但文件依然保持二进制格式。
+以上例子中，生成的 external mu 文件是二进制格式，但为了方便在命令行上打印查看，最后一步用 base64 编码输出查看，但文件依然保持二进制格式。
 
-至此，各方面基础知识已经就绪，现在开始生成密钥并做签名。
+至此，ML-DSA 的基础知识已经介绍完毕，下面转向基础环境说明。
 
 ## 三、基础环境说明
 
@@ -143,7 +143,7 @@ base64 -w0 firmware.mu; echo
 | 25.10 | questing | 3.5.3 | 是 |
 | 26.04 LTS | resolute | 3.5.5 | 是 |
 
-Ubuntu LTS 版本在生命周期内只向 OpenSSL 实施安全补丁，不会升级大版本，因此 Ubuntu 22.04 与 24.04 无法通过 `apt` 升级 OpenSSL 获得支持 ML-DSA 的 OpenSSL。虽然如此，本文生成 ML-DSA 密钥并签名的是不需要升级 OpenSSL 的。系统自带的 OpenSSL 3.0 虽然无法解析 ML-DSA 公钥和证书，但不影响 CloudHSM CLI 和 SDK 工作生成密钥和签名：CloudHSM CLI 与 JCE Provider SDK 的 ML-DSA 运算都在 HSM 内完成，客户端程序也不链接系统的 OpenSSL 库。执行如下命令查看 CloudHSM CLI 的动态库依赖：
+Ubuntu LTS 版本在生命周期内只向 OpenSSL 实施安全补丁，不会升级大版本，因此 Ubuntu 22.04 与 24.04 无法通过 `apt` 升级 OpenSSL 获得支持 ML-DSA 的 OpenSSL。虽然如此，本文生成 ML-DSA 密钥并签名是不需要升级 OpenSSL 的。系统自带的 OpenSSL 3.0 虽然无法解析 ML-DSA 公钥和证书，但不影响 CloudHSM CLI 和 SDK 工作生成密钥和签名：CloudHSM CLI 与 JCE Provider SDK 的 ML-DSA 运算都在 HSM 内完成，客户端程序也不链接系统的 OpenSSL 库。执行如下命令查看 CloudHSM CLI 的动态库依赖：
 
 ```shell
 ldd /opt/cloudhsm/bin/cloudhsm-cli
@@ -166,7 +166,7 @@ ldd /opt/cloudhsm/bin/cloudhsm-cli
 - 系统自带 OpenSSL 的版本不影响使用 CloudHSM 生成密钥、使用 CloudHSM 做签名；
 - 如果希望不调用 CloudHSM ，而是在加密机之外的应用代码中用 OpenSSL 库解析 ML-DSA 公钥、用 OpenSSL 库 + 公钥进行验签，那么此时才需要最新 OpenSSL 3.5以上版本。
 
-针对第二个场景，可不替换本机 OpenSSL 库，而是独立安装一个OpenSSL 3.5 版本，采用从源代码做编译并安装到 `/opt` 下的独立目录，这样不会覆盖系统自带的库。此外，也可以用容器方式，在本机启动一个 Ubuntu 26.04 容器，在其中运行 OpenSLL 软件库。
+针对第二个场景，可不替换本机 OpenSSL 库，而是独立安装一个OpenSSL 3.5 版本，采用从源代码做编译并安装到 `/opt` 下的独立目录，这样不会覆盖系统自带的库。此外，也可以用容器方式，在本机启动一个 Ubuntu 26.04 容器，在其中运行 OpenSSL 软件库。
 
 ### 3、JDK 版本说明
 
@@ -266,7 +266,7 @@ Enter password:
 
 ### 2、生成 ML-DSA 密钥
 
-本节按照第三章的分析选用 ML-DSA-65 参数集。执行如下命令创建密钥，并将私钥留在 CloudHSM，公钥下载到运行 CloudHSM CLI 的环境上。
+本节按照第二章第 2 节的分析选用 ML-DSA-65 参数集。执行如下命令创建密钥，并将私钥留在 CloudHSM，公钥下载到运行 CloudHSM CLI 的环境上。
 
 ```shell
 key generate-asymmetric-pair ml-dsa \
@@ -391,7 +391,7 @@ key generate-asymmetric-pair ml-dsa \
 - `key-reference` 是密钥在集群内的句柄，后续命令既可以用标签检索，也可以用 `key-reference=0x0000000000001cfa` 这种方式直接引用；
 - 公钥与私钥的 `encrypt`、`decrypt`、`wrap`、`unwrap`、`derive` 属性均为 `false`，私钥只有 `sign` 为 `true`，公钥只有 `verify` 为 `true`。
 
-上述加密类属性为 `false` 的原因见第三章第 1 节。CloudHSM 在生成 ML-DSA 密钥时会拒绝设置这些属性，下面以会话密钥方式进行验证（`--session` 参数生成的密钥仅存在于当前会话，会话结束即销毁，不会残留在 HSM 中），执行如下命令：
+上述加密类属性为 `false` 的原因见第二章第 1 节。CloudHSM 在生成 ML-DSA 密钥时会拒绝设置这些属性，下面以会话密钥方式进行验证（`--session` 参数生成的密钥仅存在于当前会话，会话结束即销毁，不会残留在 HSM 中），执行如下命令：
 
 ```shell
 key generate-asymmetric-pair ml-dsa \
@@ -713,7 +713,846 @@ OpenSSL 3.5.5 对原始文件验签成功，对篡改后的文件验签失败。
 
 ## 五、使用 Java 代码通过 JCE Provider SDK 生成 ML-DSA 密钥并做签名和校验
 
+### 1、构建环境与项目结构
+
+本章使用 Java 代码通过 CloudHSM JCE Provider SDK 5 完成与第四章相同的流程，源代码位于本仓库的 `pom.xml` 与 `src` 目录。构建与运行环境采用第三章推荐的 Amazon Corretto 25 与 Maven。执行如下命令确认版本：
+
+```shell
+java -version
+mvn -v
+```
+
+返回结果如下：
+
+```shell
+openjdk version "25.0.5.1" 2026-11-17 LTS
+OpenJDK Runtime Environment Corretto-25.0.5.1.2 (build 25.0.5.1+2-LTS)
+OpenJDK 64-Bit Server VM Corretto-25.0.5.1.2 (build 25.0.5.1+2-LTS, mixed mode, sharing)
+Apache Maven 3.9.16 (2bdd9fddda4b155ebf8000e807eb73fd829a51d5)
+Maven home: /opt/maven
+Java version: 25.0.5.1, vendor: Amazon.com Inc., runtime: /usr/lib/jvm/java-25-amazon-corretto
+```
+
+项目结构如下：
+
+```shell
+cloudhsm-pqc-ml-dsa
+├── pom.xml
+└── src/main/java/com/example/cloudhsm/mldsa
+    ├── MlDsaDemo.java          # 命令行入口，解析子命令与参数
+    ├── CloudHsmMlDsa.java      # 调用 JCE Provider：初始化与登录、生成密钥、检索密钥、导出公钥、签名与验签
+    ├── ExternalMu.java         # 使用 JDK 内置的 SHAKE256 计算 external mu，不连接 CloudHSM
+    ├── OfflineVerifier.java    # 使用 JDK 内置的 ML-DSA 实现离线验签，不连接 CloudHSM
+    └── Pem.java                # 读写 PEM 格式的公钥文件
+```
+
+构建产物是一个可执行 Jar 包，通过子命令完成各个步骤。各子命令与第四章 CloudHSM CLI 操作的对应关系如下：
+
+| Java 子命令 | 对应的第四章操作 | 是否连接 CloudHSM |
+| --- | --- | --- |
+| `genkey` | `key generate-asymmetric-pair ml-dsa` | 是 |
+| `export-pubkey` | `key generate-file --encoding pem` | 是 |
+| `sign`、`verify` | `crypto sign ml-dsa`、`crypto verify ml-dsa`，参数 `--data-type raw` | 是 |
+| `compute-mu` | 第二章第 4 节使用 OpenSSL 计算 μ 的命令 | 否 |
+| `sign-mu`、`verify-mu` | `crypto sign ml-dsa`、`crypto verify ml-dsa`，参数 `--data-type external-mu` | 是 |
+| `offline-verify` | 第四章第 6 节使用 OpenSSL 3.5 离线验签 | 否 |
+
+`pom.xml` 中与构建相关的配置有以下几处：
+
+- `maven.compiler.release` 设置为 `25`，按 JDK 25 编译；
+- `maven-install-plugin` 在 `validate` 阶段把 SDK 安装包自带的 `/opt/cloudhsm/java/cloudhsm-jce-5.18.1.jar` 安装到本地 Maven 仓库，坐标为 `com.amazonaws:cloudhsm-jce:5.18.1`。CloudHSM 官方示例代码仓库 aws-cloudhsm-jce-examples 也采用这种方式。升级 SDK 时只需修改属性 `cloudhsm.version`；
+- `maven-shade-plugin` 将 SDK 的 Java 类与本地库 `native/libcloudhsm_jce.so` 一并打包进同一个 Jar，即第三章所述的静态打包，运行时不再依赖 classpath 中的 SDK Jar；
+- 清单文件中加入 `Enable-Native-Access: ALL-UNNAMED`。
+
+最后两项的配置片段如下：
+
+```xml
+<transformer implementation="org.apache.maven.plugins.shade.resource.ManifestResourceTransformer">
+    <mainClass>com.example.cloudhsm.mldsa.MlDsaDemo</mainClass>
+    <manifestEntries>
+        <Enable-Native-Access>ALL-UNNAMED</Enable-Native-Access>
+    </manifestEntries>
+</transformer>
+...
+<filter>
+    <artifact>*:*</artifact>
+    <excludes>
+        <exclude>META-INF/MANIFEST.MF</exclude>
+        <exclude>META-INF/*.SF</exclude>
+        <exclude>META-INF/*.DSA</exclude>
+        <exclude>META-INF/*.RSA</exclude>
+    </excludes>
+</filter>
+```
+
+SDK 的 Jar 包带有 Amazon 的签名文件 `META-INF/AMAZONCL.SF` 与 `META-INF/AMAZONCL.RSA`，合并到新 Jar 后签名已不再对应原始内容，如果不剔除，JVM 加载时会报告签名摘要无效。本文使用的 Amazon Corretto 属于 OpenJDK 发行版，不要求 JCE Provider 的 Jar 包必须签名，因此静态打包后可以正常加载。
+
+`Enable-Native-Access` 与 JEP 472 有关。SDK 通过 `System.load` 加载本地库，JDK 25 会将其视为受限方法调用。未加入该清单项时，每次运行都会输出如下告警：
+
+```shell
+WARNING: A restricted method in java.lang.System has been called
+WARNING: java.lang.System::load has been called by com.amazonaws.cloudhsm.jce.provider.NativeLibraryLoader in an unnamed module (file:/home/ubuntu/environment/cloudhsm/cloudhsm-pqc-ml-dsa/target/cloudhsm-ml-dsa.jar)
+WARNING: Use --enable-native-access=ALL-UNNAMED to avoid a warning for callers in this module
+WARNING: Restricted methods will be blocked in a future release unless native access is enabled
+```
+
+告警提示后续 JDK 版本会默认阻止未授权的本地库访问，因此在清单中显式授权。以 `java -jar` 方式运行时该清单项生效；如果改用 classpath 方式启动，需要在命令行加 `--enable-native-access=ALL-UNNAMED` 参数。
+
+在仓库目录下执行如下命令进行构建：
+
+```shell
+mvn -B clean package | grep -E "Installing|Building jar|BUILD"
+ls -lh target/cloudhsm-ml-dsa.jar
+```
+
+返回结果如下：
+
+```shell
+[INFO] Installing /opt/cloudhsm/java/cloudhsm-jce-5.18.1.jar to /home/ubuntu/.m2/repository/com/amazonaws/cloudhsm-jce/5.18.1/cloudhsm-jce-5.18.1.jar
+[INFO] Installing /tmp/mvninstall7144373749480965895.pom to /home/ubuntu/.m2/repository/com/amazonaws/cloudhsm-jce/5.18.1/cloudhsm-jce-5.18.1.pom
+[INFO] Building jar: /home/ubuntu/environment/cloudhsm/cloudhsm-pqc-ml-dsa/target/cloudhsm-pqc-ml-dsa-1.0.0.jar
+[INFO] BUILD SUCCESS
+-rw-rw-r-- 1 ubuntu ubuntu 11M Dec 12 06:26 target/cloudhsm-ml-dsa.jar
+```
+
+`target/cloudhsm-ml-dsa.jar` 即包含 SDK 的可执行 Jar，体积约 11 MB，其中大部分是 SDK 的本地库。为了避免测试文件混入代码仓库，后续命令在独立的工作目录中执行，并通过环境变量引用该 Jar：
+
+```shell
+export JAR=<仓库目录>/target/cloudhsm-ml-dsa.jar
+mkdir -p ~/mldsa-java-test && cd ~/mldsa-java-test
+```
+
+构建完成后，接下来配置 JCE Provider 与集群的连接。
+
+### 2、配置 JCE Provider 并连接集群
+
+JCE Provider 与 CloudHSM CLI 使用各自独立的配置文件，CLI 读取 `/opt/cloudhsm/etc/cloudhsm-cli.cfg`，JCE Provider 读取 `/opt/cloudhsm/etc/cloudhsm-jce.cfg`。第四章第 1 节中 `configure-cli` 的设置不会作用于 JCE Provider，需要使用 `configure-jce` 单独配置 HSM 地址。如果集群只有一个 HSM 节点，还需要单独禁用密钥可用性检查。执行如下命令：
+
+```shell
+sudo /opt/cloudhsm/bin/configure-jce -a <HSM IP 地址>
+sudo /opt/cloudhsm/bin/configure-jce --disable-key-availability-check
+```
+
+在单节点集群上未禁用该检查时，本章程序的报错信息与 CLI 不同，不会直接提示可用性检查：导出公钥时报告 `java.security.spec.InvalidKeySpecException: Key encoding is not available`，签名时报告 `com.amazonaws.cloudhsm.jce.jni.exception.KeyUsageException: Key does not meet the availability requirements`。
+
+注意：与第四章相同，生产集群应部署至少两个 HSM，并保持密钥可用性检查处于启用状态。此外，如果出现 CLI 可以正常连接、而 Java 程序连接失败的情况，应首先比较两份配置文件中的 HSM 地址是否一致，例如集群中的 HSM 被替换后只重新配置了 CLI。
+
+JCE Provider 默认读取上述路径的配置文件。容器等部署环境中配置文件可能挂载在其他位置，本文代码支持通过环境变量 `CLOUDHSM_JCE_CONFIG` 指定配置文件路径，此时调用的是 `CloudHsmProvider(String path)` 构造函数。
+
+登录凭证方面，JCE Provider SDK 5 的 `CloudHsmProvider` 构造函数在检测到环境变量 `HSM_USER` 与 `HSM_PASSWORD`（或同名的 Java 系统属性）时，会以该 Crypto User 身份隐式登录，应用代码中不需要编写登录逻辑。初始化代码如下：
+
+```java
+public static void initProvider() throws Exception {
+    if (System.getenv("HSM_USER") == null || System.getenv("HSM_PASSWORD") == null) {
+        throw new IllegalStateException("请先设置环境变量 HSM_USER 与 HSM_PASSWORD");
+    }
+    if (Security.getProvider(CloudHsmProvider.PROVIDER_NAME) == null) {
+        String config = System.getenv("CLOUDHSM_JCE_CONFIG");
+        Security.addProvider(config == null ? new CloudHsmProvider() : new CloudHsmProvider(config));
+    }
+}
+```
+
+执行如下命令设置登录凭证：
+
+```shell
+export HSM_USER=user01
+export HSM_PASSWORD=<user01-password>
+```
+
+注意：与第四章的 `CLOUDHSM_PIN` 相同，环境变量 `HSM_PASSWORD` 中保存着明文密码，测试完成后应执行 `unset HSM_PASSWORD` 清除。生产环境应由 AWS Secrets Manager 等服务在运行时注入，不要写入镜像、脚本或 Shell 历史记录。
+
+连接配置完成后，下面使用 Java 代码生成密钥。
+
+### 3、生成 ML-DSA 密钥
+
+生成密钥的核心代码位于 `CloudHsmMlDsa.generateKeyPair`，通过 `KeyAttributesMap` 分别设置公钥与私钥的属性，再交给 CloudHSM 的 `KeyPairGenerator`：
+
+```java
+KeyAttributesMap publicAttributes = new KeyAttributesMap();
+publicAttributes.put(KeyAttribute.KEY_TYPE, KeyType.MLDSA);
+publicAttributes.put(KeyAttribute.MLDSA_ALGORITHM, MldsaAlgorithm.MlDsa65);
+publicAttributes.put(KeyAttribute.LABEL, "java-ml-dsa-65-public");
+publicAttributes.put(KeyAttribute.TOKEN, true);
+publicAttributes.put(KeyAttribute.VERIFY, true);
+
+KeyAttributesMap privateAttributes = new KeyAttributesMap();
+privateAttributes.put(KeyAttribute.KEY_TYPE, KeyType.MLDSA);
+privateAttributes.put(KeyAttribute.MLDSA_ALGORITHM, MldsaAlgorithm.MlDsa65);
+privateAttributes.put(KeyAttribute.LABEL, "java-ml-dsa-65-private");
+privateAttributes.put(KeyAttribute.TOKEN, true);
+privateAttributes.put(KeyAttribute.SIGN, true);
+privateAttributes.put(KeyAttribute.EXTRACTABLE, false);
+
+KeyPairGenerator generator = KeyPairGenerator.getInstance("ML-DSA", CloudHsmProvider.PROVIDER_NAME);
+generator.initialize(new KeyPairAttributesMap(publicAttributes, privateAttributes));
+KeyPair keyPair = generator.generateKeyPair();
+```
+
+各属性与第四章第 2 节 CLI 参数的对应关系如下：
+
+- `MLDSA_ALGORITHM`：指定参数集，取值为 `MldsaAlgorithm.MlDsa44`、`MlDsa65`、`MlDsa87`，对应 CLI 的 `--mldsa-algorithm`。SDK 还注册了 `ML-DSA-44`、`ML-DSA-65`、`ML-DSA-87` 三个预绑定参数集的算法名，供 `keytool -keyalg ML-DSA-65` 等场景使用；
+- `LABEL`：密钥标签，对应 CLI 的 `--public-label` 与 `--private-label`。为了与第四章的密钥区分，本章使用 `java-ml-dsa-65-public` 与 `java-ml-dsa-65-private`；
+- `VERIFY`、`SIGN`、`EXTRACTABLE`：与 CLI 的 `verify=true`、`sign=true`、`extractable=false` 含义相同；
+- `TOKEN`：设置为 `true` 表示持久化密钥，会同步到集群内所有 HSM 并进入集群备份。这一项与 CLI 的默认行为不同，需要特别注意：CLI 默认生成持久化密钥，只有加 `--session` 参数才生成会话密钥；而 JCE Provider 中 `TOKEN` 的默认值为 `false`，不显式设置时生成的是会话密钥，连接断开或程序退出后即被销毁。
+
+CloudHSM 允许多个密钥使用相同的标签，而后续步骤按标签检索密钥，标签重复会导致无法确定使用哪一个密钥。因此程序在生成前先检索同名标签，存在同名密钥时拒绝生成。检索使用 SDK 提供的 `KeyStoreWithAttributes`，按标签、密钥类别和密钥类型三个条件过滤：
+
+```java
+KeyStoreWithAttributes keyStore =
+        KeyStoreWithAttributes.getInstance(CloudHsmProvider.CLOUDHSM_KEYSTORE_TYPE);
+keyStore.load(null, null);
+
+KeyAttributesMap filter = new KeyAttributesMap();
+filter.put(KeyAttribute.LABEL, label);
+filter.put(KeyAttribute.OBJECT_CLASS, ObjectClassType.PRIVATE_KEY);
+filter.put(KeyAttribute.KEY_TYPE, KeyType.MLDSA);
+List<Key> keys = keyStore.getKeys(filter);
+```
+
+执行如下命令生成密钥：
+
+```shell
+java -jar $JAR genkey \
+    --algorithm ML-DSA-65 \
+    --public-label java-ml-dsa-65-public \
+    --private-label java-ml-dsa-65-private
+```
+
+返回结果如下：
+
+```shell
+密钥对生成成功，参数集: ML-DSA-65
+公钥类型: CloudHsmMldsaPublicKey，标签: java-ml-dsa-65-public
+私钥类型: CloudHsmMldsaPrivateKey，标签: java-ml-dsa-65-private
+公钥 SubjectPublicKeyInfo 长度: 1974 字节
+私钥 getEncoded(): null
+```
+
+`KeyPairGenerator` 返回的 `CloudHsmMldsaPublicKey` 与 `CloudHsmMldsaPrivateKey` 是指向 HSM 内密钥对象的句柄。私钥的 `getEncoded()` 返回 `null`，说明私钥材料不会进入 JVM 内存。公钥的 SubjectPublicKeyInfo 长度为 1974 字节，即 22 字节的 ASN.1 头部加上 1952 字节的原始公钥。
+
+使用同一标签再次执行上述命令，返回结果如下：
+
+```shell
+执行失败: java.lang.IllegalStateException: HSM 中已存在同名标签的密钥，请更换标签
+```
+
+为了确认 Java 代码设置的属性已在 HSM 中生效，使用 CloudHSM CLI 查看私钥属性。沿用第四章第 4 节设置的 `CLOUDHSM_ROLE` 与 `CLOUDHSM_PIN` 环境变量，执行如下命令：
+
+```shell
+/opt/cloudhsm/bin/cloudhsm-cli key list \
+    --filter attr.label=java-ml-dsa-65-private attr.class=private-key \
+    --verbose
+```
+
+返回结果如下：
+
+```json
+{
+  "error_code": 0,
+  "data": {
+    "matched_keys": [
+      {
+        "key-reference": "0x0000000000001305",
+        "key-info": {
+          "key-owners": [
+            {
+              "username": "user01",
+              "key-coverage": "full"
+            }
+          ],
+          "shared-users": [],
+          "key-quorum-values": {
+            "manage-key-quorum-value": 0,
+            "use-key-quorum-value": 0
+          },
+          "cluster-coverage": "full"
+        },
+        "attributes": {
+          "key-type": "ml-dsa",
+          "label": "java-ml-dsa-65-private",
+          "id": "0x",
+          "check-value": "0xad8d62",
+          "class": "private-key",
+          "encrypt": false,
+          "decrypt": false,
+          "token": true,
+          "always-sensitive": true,
+          "derive": false,
+          "destroyable": true,
+          "extractable": false,
+          "local": true,
+          "modifiable": true,
+          "never-extractable": true,
+          "private": true,
+          "mldsa-algorithm": "ML-DSA-65",
+          "sensitive": true,
+          "sign": true,
+          "trusted": false,
+          "unwrap": false,
+          "verify": false,
+          "wrap": false,
+          "wrap-with-trusted": false,
+          "key-length-bytes": 4032
+        }
+      }
+    ],
+    "total_key_count": 1,
+    "returned_key_count": 1
+  }
+}
+```
+
+私钥的 `token` 为 `true`，`sign` 为 `true`，`extractable` 为 `false`，`local` 与 `never-extractable` 均为 `true`，`encrypt`、`decrypt`、`wrap`、`unwrap`、`derive` 均为 `false`，与第四章 CLI 生成的私钥属性完全一致。由此可见，CLI 与 JCE Provider 生成的是同一类 HSM 密钥对象，二者可以互相检索和使用。
+
+注意：与第四章相同，该私钥不可导出，也不能导入，唯一的恢复途径是 CloudHSM 集群备份。如需删除，可调用密钥对象的 `destroy()` 方法或使用 CLI 的 `key delete` 命令，执行前务必确认已无业务使用该密钥。
+
+密钥对生成后，下面导出公钥。
+
+### 4、导出公钥并校验算法
+
+根据 CloudHSM 官方文档，JCE Provider 的 ML-DSA `KeyFactory` 只支持通过 `getKeySpec` 导出公钥，返回 `X509EncodedKeySpec`；不支持通过 `generatePublic` 与 `generatePrivate` 导入 ML-DSA 密钥。导出代码如下：
+
+```java
+KeyFactory keyFactory = KeyFactory.getInstance("ML-DSA", CloudHsmProvider.PROVIDER_NAME);
+byte[] spki = keyFactory.getKeySpec(publicKey, X509EncodedKeySpec.class).getEncoded();
+```
+
+返回的字节数组是 DER 编码的 SubjectPublicKeyInfo，程序将其按每行 64 个字符做 Base64 编码，写成 PEM 文件。执行如下命令：
+
+```shell
+java -jar $JAR export-pubkey \
+    --public-label java-ml-dsa-65-public \
+    --path java-ml-dsa-65-public.pem
+
+head -3 java-ml-dsa-65-public.pem
+wc -c java-ml-dsa-65-public.pem
+openssl asn1parse -in java-ml-dsa-65-public.pem
+```
+
+返回结果如下：
+
+```shell
+公钥已导出到 java-ml-dsa-65-public.pem，DER 长度: 1974 字节
+-----BEGIN PUBLIC KEY-----
+MIIHsjALBglghkgBZQMEAxIDggehAFstykm8pe3WEjjdzjcdzzpr5064oJBdza4m
+GVUmi8egQHutwLljPbdBJ2WVozvvmoSH0szdVnn4qH8XDtBzA8oOMXxfJo9FeN5j
+2726 java-ml-dsa-65-public.pem
+    0:d=0  hl=4 l=1970 cons: SEQUENCE          
+    4:d=1  hl=2 l=  11 cons: SEQUENCE          
+    6:d=2  hl=2 l=   9 prim: OBJECT            :2.16.840.1.101.3.4.3.18
+   17:d=1  hl=4 l=1953 prim: BIT STRING        
+```
+
+文件大小、ASN.1 结构与算法 OID `2.16.840.1.101.3.4.3.18`（`id-ml-dsa-65`）均与第四章第 3 节 CLI 导出的公钥一致。进一步使用 CLI 导出同一个公钥，与 Java 导出的文件逐字节比较，执行如下命令：
+
+```shell
+/opt/cloudhsm/bin/cloudhsm-cli key generate-file \
+    --encoding pem \
+    --path cli-export.pem \
+    --filter attr.label=java-ml-dsa-65-public attr.class=public-key
+
+cmp cli-export.pem java-ml-dsa-65-public.pem && echo "两份公钥文件完全相同"
+```
+
+返回结果如下：
+
+```shell
+{
+  "error_code": 0,
+  "data": {
+    "message": "Successfully generated key file"
+  }
+}
+两份公钥文件完全相同
+```
+
+两份文件完全相同，说明 Java 代码导出的 PEM 公钥可以直接用于第四章介绍的 OpenSSL 计算与验签命令。
+
+公钥导出后，接下来进行签名测试。
+
+### 5、对小文件做签名测试、并在 HSM 内验签
+
+`raw` 模式对应 JCE Provider 的签名算法名 `ML-DSA`，由 HSM 对完整消息执行纯 ML-DSA 签名。签名与验签代码如下：
+
+```java
+Signature signer = Signature.getInstance("ML-DSA", CloudHsmProvider.PROVIDER_NAME);
+signer.initSign(privateKey);
+signer.update(data);
+byte[] signature = signer.sign();
+
+Signature verifier = Signature.getInstance("ML-DSA", CloudHsmProvider.PROVIDER_NAME);
+verifier.initVerify(publicKey);
+verifier.update(data);
+boolean valid = verifier.verify(signature);
+```
+
+JDK 25 的 SUN Provider 同样注册了名为 `ML-DSA` 的签名算法，而 JDK 内置实现无法使用 HSM 中的私钥。因此调用 `Signature.getInstance` 时应显式指定 CloudHSM Provider，避免由 JCA 框架按 Provider 优先级选择实现。
+
+执行如下命令对小文件签名：
+
+```shell
+echo -n "hello ml-dsa" > data.txt
+
+java -jar $JAR sign \
+    --private-label java-ml-dsa-65-private \
+    --data-path data.txt \
+    --signature-path data.sig
+
+ls -l data.sig
+```
+
+返回结果如下：
+
+```shell
+签名成功，数据长度: 12 字节，签名长度: 3309 字节
+-rw-rw-r-- 1 ubuntu ubuntu 3309 Dec 12 06:22 data.sig
+```
+
+`Signature.sign()` 直接返回二进制签名值，不需要像 CLI 那样从 JSON 中做 Base64 解码，签名长度同样为 3309 字节。使用 HSM 中的公钥验签，执行如下命令：
+
+```shell
+java -jar $JAR verify \
+    --public-label java-ml-dsa-65-public \
+    --data-path data.txt \
+    --signature-path data.sig
+```
+
+返回结果如下：
+
+```shell
+验签结果: 签名有效
+```
+
+作为对照，对修改了一个字符的数据验签，执行如下命令：
+
+```shell
+echo -n "hello ml-dsb" > bad.txt
+
+java -jar $JAR verify \
+    --public-label java-ml-dsa-65-public \
+    --data-path bad.txt \
+    --signature-path data.sig
+```
+
+返回结果如下：
+
+```shell
+验签结果: 签名无效
+```
+
+这里需要注意 JCE Provider 在签名不匹配时的行为。按照 JCA 规范，`Signature.verify()` 在签名不匹配时应返回 `false`；而本文实测 JCE Provider SDK 5.18.1 不返回 `false`，而是抛出运行时异常 `com.amazonaws.cloudhsm.jce.jni.exception.DataException`，未做处理时程序输出如下：
+
+```shell
+执行失败: com.amazonaws.cloudhsm.jce.jni.exception.DataException: The input data to the cryptographic operation was invalid.
+```
+
+此时 JCE 日志 `/opt/cloudhsm/run/cloudhsm-jce.log` 中记录的固件错误如下：
+
+```shell
+ML-DSA Verify operation received firmware error: Input data or parameter is not valid for this operation. Internal error code: 0x00000081
+```
+
+该异常继承自 `RuntimeException`，不是 `SignatureException`，按 JCA 规范编写的 `catch (SignatureException e)` 无法捕获。业务代码如果直接使用 `verify()` 的返回值判断签名，签名被篡改时会以未捕获异常的方式中断，而不是走签名无效的处理分支。本文代码通过 `getCloudHsmExceptionCause()` 区分异常原因，将 `DATA_INVALID` 转换为 `false`，其他原因继续向上抛出：
+
+```java
+try {
+    return verifier.verify(signature);
+} catch (DataException e) {
+    if (e.getCloudHsmExceptionCause() == DataExceptionCause.DATA_INVALID) {
+        return false;
+    }
+    throw e;
+}
+```
+
+第二章第 4 节提到，ML-DSA-65 在 `raw` 模式下单次最多可以签名 12636 字节。使用 JCE Provider 复测该上限，执行如下命令：
+
+```shell
+head -c 12636 /dev/urandom > d12636.bin
+head -c 12637 /dev/urandom > d12637.bin
+
+java -jar $JAR sign --private-label java-ml-dsa-65-private --data-path d12636.bin --signature-path d12636.sig
+java -jar $JAR sign --private-label java-ml-dsa-65-private --data-path d12637.bin --signature-path d12637.sig
+```
+
+返回结果如下：
+
+```shell
+签名成功，数据长度: 12636 字节，签名长度: 3309 字节
+执行失败: com.amazonaws.cloudhsm.jce.jni.exception.DataException: The input data to a cryptographic operation has a bad length.
+```
+
+JCE Provider 的上限与 CLI 相同。与 CLI 只返回 `An error occurred while signing` 不同，JCE Provider 对超长数据给出了明确的长度错误，异常原因为 `DATA_LEN_RANGE`，可以与签名不匹配的 `DATA_INVALID` 区分开。验签时传入超长数据也会得到相同的长度错误。
+
+小文件的签名验签测试完成，下面介绍大体积文件的签名方法。
+
+### 6、对大体积文件做签名、并在 HSM 内验签
+
+#### (1) 使用 JDK 25 内置的 SHAKE256 计算 external-mu
+
+第二章第 4 节使用 OpenSSL 命令计算 μ，Java 程序中可以直接用 JDK 完成同样的计算。本文实测 Corretto 25 的 SUN Provider 注册了名为 `SHAKE256-512` 的 `MessageDigest`，即输出长度为 512 位（64 字节）的 SHAKE256，正好满足 FIPS 204 中 tr 与 μ 的长度要求，不需要引入 Bouncy Castle 等第三方库。计算代码位于 `ExternalMu.compute`，核心部分如下：
+
+```java
+MessageDigest shake = MessageDigest.getInstance("SHAKE256-512", "SUN");
+
+// tr = SHAKE256(公钥, 64 字节)
+byte[] tr = shake.digest(rawPublicKey(spki));
+
+// μ = SHAKE256(tr || 0x00 || 0x00 || 消息, 64 字节)
+shake.update(tr);
+shake.update(new byte[] {0x00, 0x00});
+try (InputStream in = Files.newInputStream(dataPath)) {
+    byte[] buffer = new byte[1024 * 1024];
+    int n;
+    while ((n = in.read(buffer)) > 0) {
+        shake.update(buffer, 0, n);
+    }
+}
+byte[] mu = shake.digest();
+```
+
+代码与第二章第 4 节的 OpenSSL 命令按相同的公式计算：
+
+- `rawPublicKey` 从 SubjectPublicKeyInfo 中取出 1952 字节的原始公钥，作用相当于 `openssl asn1parse -strparse 17`。方法内先用 JDK 的 `KeyFactory` 解析公钥并取得参数集名称，再校验偏移 17 处的 BIT STRING 标签与总长度，三个参数集的 ASN.1 头部均为 22 字节；
+- 两个 `0x00` 分别是纯 ML-DSA 的域分隔符和空上下文的长度，作用相当于 `printf '\000\000'`；
+- 文件以 1 MB 缓冲区流式读入，300 MB 的文件不会整体加载到内存。
+
+首先按第四章第 5 节的方法生成 300 MB 测试文件，然后计算 μ。该步骤只读取 PEM 公钥文件，不加载 CloudHSM JCE Provider，也不连接 CloudHSM。执行如下命令：
+
+```shell
+head -c 300M /dev/urandom > firmware.bin
+
+java -jar $JAR compute-mu \
+    --public-key-path java-ml-dsa-65-public.pem \
+    --data-path firmware.bin \
+    --mu-path firmware.mu
+
+ls -l firmware.mu
+```
+
+返回结果如下：
+
+```shell
+μ 长度: 64 字节
+μ (Base64): qyBaTcJ8M2O07QH7vshKpa6d7V+pyqOa+5K46HYnCiximzTt9wuCAaW/qHF+WyY4cYTyGLItAIOgOTzhpLYOYA==
+-rw-rw-r-- 1 ubuntu ubuntu 64 Dec 12 06:23 firmware.mu
+```
+
+由于本章使用的密钥对和测试文件均与第四章不同，μ 的取值也不同。为了验证 Java 代码的计算结果正确，使用第二章第 4 节的 OpenSSL 命令对同一公钥和文件计算 μ，并与 Java 的结果比较。执行如下命令：
+
+```shell
+{
+    openssl asn1parse -inform PEM -in java-ml-dsa-65-public.pem -strparse 17 -noout -out - 2>/dev/null |
+    openssl dgst -shake256 -xoflen 64 -binary
+    printf '\000\000'
+    cat firmware.bin
+} | openssl dgst -shake256 -xoflen 64 -binary > firmware-openssl.mu
+
+cmp firmware.mu firmware-openssl.mu && echo "两种方式计算的 μ 完全相同"
+```
+
+返回结果如下：
+
+```shell
+两种方式计算的 μ 完全相同
+```
+
+JDK 与 OpenSSL 计算的 μ 逐字节相同。接下来将 μ 交给 HSM 签名。
+
+#### (2) 生成签名
+
+`external-mu` 模式对应 JCE Provider 的签名算法名 `ML-DSA-EXTERNAL-MU`，调用方式与纯 ML-DSA 相同，只是 `update()` 传入的是 64 字节的 μ，而不是原始文件。代码如下：
+
+```java
+Signature signer = Signature.getInstance("ML-DSA-EXTERNAL-MU", CloudHsmProvider.PROVIDER_NAME);
+signer.initSign(privateKey);
+signer.update(mu);
+byte[] signature = signer.sign();
+```
+
+执行如下命令：
+
+```shell
+java -jar $JAR sign-mu \
+    --private-label java-ml-dsa-65-private \
+    --mu-path firmware.mu \
+    --signature-path firmware.sig
+
+ls -l firmware.sig
+```
+
+返回结果如下：
+
+```shell
+签名成功，签名长度: 3309 字节
+-rw-rw-r-- 1 ubuntu ubuntu 3309 Dec 12 06:23 firmware.sig
+```
+
+签名长度为 3309 字节，与文件大小无关。程序在签名前会检查 μ 文件是否为 64 字节，避免误将原始文件传入 `ML-DSA-EXTERNAL-MU` 算法。
+
+签名生成后，接下来在 HSM 内校验签名。
+
+#### (3) 在 HSM 内校验签名
+
+在 HSM 侧验签时，同样使用 `ML-DSA-EXTERNAL-MU` 算法并传入 μ。执行如下命令：
+
+```shell
+java -jar $JAR verify-mu \
+    --public-label java-ml-dsa-65-public \
+    --mu-path firmware.mu \
+    --signature-path firmware.sig
+```
+
+返回结果如下：
+
+```shell
+验签结果: 签名有效
+```
+
+作为对照，按第四章第 5 节的方法改写文件第 150 MB 处的一个字节，重新计算 μ 后验签。执行如下命令：
+
+```shell
+cp firmware.bin firmware-bad.bin
+printf '\001' | dd of=firmware-bad.bin bs=1 seek=157286400 conv=notrunc 2>/dev/null
+
+java -jar $JAR compute-mu \
+    --public-key-path java-ml-dsa-65-public.pem \
+    --data-path firmware-bad.bin \
+    --mu-path firmware-bad.mu
+
+java -jar $JAR verify-mu \
+    --public-label java-ml-dsa-65-public \
+    --mu-path firmware-bad.mu \
+    --signature-path firmware.sig
+```
+
+返回结果如下：
+
+```shell
+μ 长度: 64 字节
+μ (Base64): cTts5FMgH7Vs47mJDslAAX6E7NDEX8UqG0xkrbw7v0VV3ePwwwJWw3W5CeAqpFgjx67YdjRvb3aEq0Oyv1c/2Q==
+验签结果: 签名无效
+```
+
+文件中一个字节的变化使 μ 完全改变，HSM 验签失败。此外，本文还使用第四章的 CLI 命令 `crypto verify ml-dsa --data-type external-mu` 校验了 Java 生成的 `firmware.sig`，并使用 Java 程序的 `verify-mu` 子命令校验了 CLI 用 `cli-ml-dsa-65-private` 生成的签名，结果均为签名有效，说明 CLI 与 JCE Provider 生成的签名可以互相验证。
+
+HSM 侧验签确认了签名与 μ 的对应关系，下面在不连接 CloudHSM 的环境中用 JDK 完成验签。
+
+### 7、离线环境使用 JDK 25 内置 ML-DSA 基于公钥做验签（模拟设备本地不连接 CloudHSM）
+
+第四章第 6 节使用 OpenSSL 3.5 完成离线验签。对于 Java 技术栈的验签方，JDK 24 起通过 JEP 497 内置了 ML-DSA 算法，JDK 25 可以只凭 PEM 公钥完成标准 ML-DSA 验签，不需要 CloudHSM SDK，也不需要第三方密码库。
+
+CloudHSM JCE Provider 的 `KeyFactory` 不支持导入 ML-DSA 公钥，而 JDK 的 SUN Provider 支持，因此离线验签全部使用 SUN Provider。代码位于 `OfflineVerifier.verify`，核心部分如下：
+
+```java
+byte[] spki = Pem.readPublicKey(publicKeyPath);
+PublicKey publicKey = KeyFactory.getInstance("ML-DSA", "SUN")
+        .generatePublic(new X509EncodedKeySpec(spki));
+
+Signature verifier = Signature.getInstance("ML-DSA", "SUN");
+verifier.initVerify(publicKey);
+try (InputStream in = Files.newInputStream(dataPath)) {
+    byte[] buffer = new byte[1024 * 1024];
+    int n;
+    while ((n = in.read(buffer)) > 0) {
+        verifier.update(buffer, 0, n);
+    }
+}
+boolean valid = verifier.verify(Files.readAllBytes(signaturePath));
+```
+
+算法名 `ML-DSA` 表示纯 ML-DSA、空上下文，与 CloudHSM `raw` 模式和 `external-mu` 模式生成的签名对应。验签方直接读取完整文件，不需要计算 μ，也不需要知道签名方使用了哪种模式。
+
+为了模拟离线验签方，先清除登录凭证，然后分别对小文件、300 MB 原始文件和篡改后的文件验签。执行如下命令：
+
+```shell
+unset HSM_USER HSM_PASSWORD
+
+java -jar $JAR offline-verify \
+    --public-key-path java-ml-dsa-65-public.pem \
+    --data-path data.txt \
+    --signature-path data.sig
+
+java -jar $JAR offline-verify \
+    --public-key-path java-ml-dsa-65-public.pem \
+    --data-path firmware.bin \
+    --signature-path firmware.sig
+
+java -jar $JAR offline-verify \
+    --public-key-path java-ml-dsa-65-public.pem \
+    --data-path firmware-bad.bin \
+    --signature-path firmware.sig
+```
+
+返回结果如下：
+
+```shell
+运行时: Amazon.com Inc. 25.0.5.1+2-LTS，验签 Provider: SUN
+验签结果: 签名有效
+运行时: Amazon.com Inc. 25.0.5.1+2-LTS，验签 Provider: SUN
+验签结果: 签名有效
+运行时: Amazon.com Inc. 25.0.5.1+2-LTS，验签 Provider: SUN
+验签结果: 签名无效
+```
+
+JDK 25 对 `raw` 模式生成的小文件签名、对 `external-mu` 模式生成的大文件签名均验签成功，对篡改后的文件验签失败，结果与第四章第 6 节的 OpenSSL 一致。
+
+使用 JDK 内置实现对大文件验签时，需要注意内存占用。虽然上述代码以流式方式调用 `update()`，但 JDK 25 的 ML-DSA 实现（`sun.security.provider.NamedSignature`）会把全部消息缓存在内存中，在 `verify()` 时再一次性计算，计算过程中还会产生消息的副本。限制堆内存为 1 GB 后对 300 MB 文件验签，执行如下命令：
+
+```shell
+java -Xmx1g -jar $JAR offline-verify \
+    --public-key-path java-ml-dsa-65-public.pem \
+    --data-path firmware.bin \
+    --signature-path firmware.sig
+```
+
+返回结果如下：
+
+```shell
+运行时: Amazon.com Inc. 25.0.5.1+2-LTS，验签 Provider: SUN
+Exception in thread "main" java.lang.OutOfMemoryError: Java heap space
+	at java.base/sun.security.provider.ML_DSA_Impls$SIG.implVerify(ML_DSA_Impls.java:231)
+	at java.base/sun.security.provider.NamedSignature.engineVerify(NamedSignature.java:125)
+	at java.base/java.security.Signature$Delegate.engineVerify(Signature.java:1383)
+	at java.base/java.security.Signature.verify(Signature.java:761)
+	at com.example.cloudhsm.mldsa.OfflineVerifier.verify(OfflineVerifier.java:40)
+	at com.example.cloudhsm.mldsa.MlDsaDemo.run(MlDsaDemo.java:119)
+	at com.example.cloudhsm.mldsa.MlDsaDemo.main(MlDsaDemo.java:37)
+```
+
+本文实测，对 300 MB 文件验签时 `-Xmx1g` 内存不足，`-Xmx1536m` 可以成功，即堆内存需要达到文件大小的 4 到 5 倍。本文测试机内存为 8 GB，JVM 默认最大堆约为 1.9 GB，因此前面不加参数的验签可以成功。在内存受限的终端设备上验证几百 MB 的固件包时，应按文件大小规划堆内存，或选择能够以流式方式计算 μ 的验签实现，并在选型阶段实测内存占用。
+
+最后，使用第四章第 6 节的 Ubuntu 26.04 容器，用 OpenSSL 3.5.5 校验 Java 生成的两个签名，执行如下命令：
+
+```shell
+docker run --rm -v "$PWD":/work -w /work ubuntu:26.04 bash -c "
+    apt-get update -qq >/dev/null 2>&1 && apt-get install -y -qq openssl >/dev/null 2>&1
+    openssl version
+    openssl pkeyutl -verify -pubin -inkey java-ml-dsa-65-public.pem -rawin -in data.txt -sigfile data.sig
+    openssl pkeyutl -verify -pubin -inkey java-ml-dsa-65-public.pem -rawin -in firmware.bin -sigfile firmware.sig"
+```
+
+返回结果如下：
+
+```shell
+OpenSSL 3.5.5 27 Jan 2026 (Library: OpenSSL 3.5.5 27 Jan 2026)
+Signature Verified Successfully
+Signature Verified Successfully
+```
+
+OpenSSL 3.5.5 同样验签成功。综上所述，通过 JCE Provider 在 CloudHSM 中生成的 ML-DSA 签名是标准 ML-DSA 签名，可以由 CloudHSM CLI、JDK 25 和 OpenSSL 3.5 等不同实现互相验证。设备端只需预置 ML-DSA 公钥，选用 JDK 25 或 OpenSSL 3.5 即可离线验签。
+
+下个章节介绍封装 PKCS#7。
+
 ## 六、封装 PKCS#7
 
 ## 七、参考文档
 
+NIST FIPS 204，Module-Lattice-Based Digital Signature Standard（ML-DSA 标准，含 external μ 的计算定义）
+
+[https://nvlpubs.nist.gov/nistpubs/FIPS/NIST.FIPS.204.pdf](https://nvlpubs.nist.gov/nistpubs/FIPS/NIST.FIPS.204.pdf)
+
+NIST FIPS 203，Module-Lattice-Based Key-Encapsulation Mechanism Standard（ML-KEM 标准）
+
+[https://nvlpubs.nist.gov/nistpubs/FIPS/NIST.FIPS.203.pdf](https://nvlpubs.nist.gov/nistpubs/FIPS/NIST.FIPS.203.pdf)
+
+NIST FIPS 202，SHA-3 Standard: Permutation-Based Hash and Extendable-Output Functions（SHAKE256 定义）
+
+[https://nvlpubs.nist.gov/nistpubs/FIPS/NIST.FIPS.202.pdf](https://nvlpubs.nist.gov/nistpubs/FIPS/NIST.FIPS.202.pdf)
+
+RFC 9881，ML-DSA 在 X.509 公钥基础设施中的算法标识符（SubjectPublicKeyInfo 结构与禁用 HashML-DSA 的规定）
+
+[https://www.rfc-editor.org/rfc/rfc9881](https://www.rfc-editor.org/rfc/rfc9881)
+
+AWS CloudHSM 官方文档：Client SDK 5 与 HSM 机型的兼容性
+
+[https://docs.aws.amazon.com/cloudhsm/latest/userguide/sdk5-hsm-types.html](https://docs.aws.amazon.com/cloudhsm/latest/userguide/sdk5-hsm-types.html)
+
+AWS CloudHSM 官方文档：使用 CloudHSM CLI 生成 ML-DSA 密钥对
+
+[https://docs.aws.amazon.com/cloudhsm/latest/userguide/cloudhsm_cli-key-generate-asymmetric-pair-mldsa.html](https://docs.aws.amazon.com/cloudhsm/latest/userguide/cloudhsm_cli-key-generate-asymmetric-pair-mldsa.html)
+
+AWS CloudHSM 官方文档：使用 CloudHSM CLI 以 ML-DSA 机制生成签名（含 OpenSSL 计算 external μ 的示例）
+
+[https://docs.aws.amazon.com/cloudhsm/latest/userguide/cloudhsm_cli-crypto-sign-mldsa.html](https://docs.aws.amazon.com/cloudhsm/latest/userguide/cloudhsm_cli-crypto-sign-mldsa.html)
+
+AWS CloudHSM 官方文档：使用 CloudHSM CLI 校验 ML-DSA 签名
+
+[https://docs.aws.amazon.com/cloudhsm/latest/userguide/cloudhsm_cli-crypto-verify-mldsa.html](https://docs.aws.amazon.com/cloudhsm/latest/userguide/cloudhsm_cli-crypto-verify-mldsa.html)
+
+AWS CloudHSM 官方文档：使用 CloudHSM CLI 导出非对称密钥（key generate-file）
+
+[https://docs.aws.amazon.com/cloudhsm/latest/userguide/cloudhsm_cli-key-generate-file.html](https://docs.aws.amazon.com/cloudhsm/latest/userguide/cloudhsm_cli-key-generate-file.html)
+
+AWS CloudHSM 官方文档：使用 CloudHSM CLI 列出密钥（key list）
+
+[https://docs.aws.amazon.com/cloudhsm/latest/userguide/cloudhsm_cli-key-list.html](https://docs.aws.amazon.com/cloudhsm/latest/userguide/cloudhsm_cli-key-list.html)
+
+AWS CloudHSM 官方文档：Client SDK 5 配置工具参数（configure-cli、configure-jce 等）
+
+[https://docs.aws.amazon.com/cloudhsm/latest/userguide/configure-tool-params5.html](https://docs.aws.amazon.com/cloudhsm/latest/userguide/configure-tool-params5.html)
+
+AWS CloudHSM 官方文档：客户端密钥持久性设置（密钥可用性检查）
+
+[https://docs.aws.amazon.com/cloudhsm/latest/userguide/working-client-sync.html](https://docs.aws.amazon.com/cloudhsm/latest/userguide/working-client-sync.html)
+
+AWS CloudHSM 官方文档：安装 Client SDK 5 的 JCE Provider（支持的 JDK 版本与登录凭证）
+
+[https://docs.aws.amazon.com/cloudhsm/latest/userguide/java-library-install_5.html](https://docs.aws.amazon.com/cloudhsm/latest/userguide/java-library-install_5.html)
+
+AWS CloudHSM 官方文档：Client SDK 5 JCE Provider 支持的机制（ML-DSA 签名类型与 KeyFactory 限制）
+
+[https://docs.aws.amazon.com/cloudhsm/latest/userguide/java-lib-supported_5.html](https://docs.aws.amazon.com/cloudhsm/latest/userguide/java-lib-supported_5.html)
+
+AWS CloudHSM 官方文档：Client SDK 5 JCE Provider 支持的密钥类型（ML-DSA 在 FIPS 模式下的可用时间）
+
+[https://docs.aws.amazon.com/cloudhsm/latest/userguide/java-lib-keys_5.html](https://docs.aws.amazon.com/cloudhsm/latest/userguide/java-lib-keys_5.html)
+
+AWS CloudHSM 官方文档：Client SDK 5 JCE Provider 支持的密钥属性（TOKEN 等属性的默认值）
+
+[https://docs.aws.amazon.com/cloudhsm/latest/userguide/java-lib-attributes_5.html](https://docs.aws.amazon.com/cloudhsm/latest/userguide/java-lib-attributes_5.html)
+
+AWS CloudHSM 官方文档：Client SDK 历史版本发布说明
+
+[https://docs.aws.amazon.com/cloudhsm/latest/userguide/client-version-previous.html](https://docs.aws.amazon.com/cloudhsm/latest/userguide/client-version-previous.html)
+
+AWS CloudHSM JCE 官方示例代码（sdk5 分支）
+
+[https://github.com/aws-samples/aws-cloudhsm-jce-examples/tree/sdk5](https://github.com/aws-samples/aws-cloudhsm-jce-examples/tree/sdk5)
+
+AWS CloudHSM JCE 官方示例代码：ML-DSA 生成密钥、纯 ML-DSA 与 external μ 签名示例 MldsaOperationsRunner.java
+
+[https://github.com/aws-samples/aws-cloudhsm-jce-examples/blob/sdk5/src/main/java/com/amazonaws/cloudhsm/examples/MldsaOperationsRunner.java](https://github.com/aws-samples/aws-cloudhsm-jce-examples/blob/sdk5/src/main/java/com/amazonaws/cloudhsm/examples/MldsaOperationsRunner.java)
+
+AWS KMS 官方文档：AWS KMS 中的后量子密钥（ML-KEM 与 ML-DSA）
+
+[https://docs.aws.amazon.com/kms/latest/developerguide/pqkeys.html](https://docs.aws.amazon.com/kms/latest/developerguide/pqkeys.html)
+
+AWS SDK 与工具官方文档：启用混合后量子 TLS（含 AWS CRT HTTP 客户端要求）
+
+[https://docs.aws.amazon.com/sdkref/latest/guide/pqtls-details.html](https://docs.aws.amazon.com/sdkref/latest/guide/pqtls-details.html)
+
+Amazon Corretto 25 下载列表
+
+[https://docs.aws.amazon.com/corretto/latest/corretto-25-ug/downloads-list.html](https://docs.aws.amazon.com/corretto/latest/corretto-25-ug/downloads-list.html)
+
+OpenJDK JEP 497：Quantum-Resistant Module-Lattice-Based Digital Signature Algorithm（JDK 内置 ML-DSA）
+
+[https://openjdk.org/jeps/497](https://openjdk.org/jeps/497)
+
+OpenJDK JEP 527：TLS 1.3 的后量子混合密钥交换
+
+[https://openjdk.org/jeps/527](https://openjdk.org/jeps/527)
+
+OpenJDK JEP 472：为限制使用 JNI 做准备（Enable-Native-Access 清单项的来源）
+
+[https://openjdk.org/jeps/472](https://openjdk.org/jeps/472)
+
+OpenSSL 3.5 发布说明（内置 ML-DSA、ML-KEM、SLH-DSA）
+
+[https://openssl-library.org/news/openssl-3.5-notes/](https://openssl-library.org/news/openssl-3.5-notes/)
+
+Ubuntu 各版本 OpenSSL 软件包发布记录（Launchpad）
+
+[https://launchpad.net/ubuntu/+source/openssl](https://launchpad.net/ubuntu/+source/openssl)

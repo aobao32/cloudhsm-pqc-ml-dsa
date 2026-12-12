@@ -1,0 +1,109 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0
+         http://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <groupId>com.example.cloudhsm</groupId>
+    <artifactId>cloudhsm-pqc-ml-dsa</artifactId>
+    <version>1.0.0</version>
+    <packaging>jar</packaging>
+
+    <name>CloudHSM ML-DSA Demo</name>
+    <description>使用 CloudHSM JCE Provider SDK 5 生成 ML-DSA 密钥并完成签名和验签</description>
+
+    <properties>
+        <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+        <maven.compiler.release>25</maven.compiler.release>
+        <!-- CloudHSM JCE Provider SDK 5 的版本与安装路径，升级 SDK 时只需修改这里 -->
+        <cloudhsm.version>5.18.1</cloudhsm.version>
+        <cloudhsm.jar.path>/opt/cloudhsm/java/cloudhsm-jce-${cloudhsm.version}.jar</cloudhsm.jar.path>
+    </properties>
+
+    <dependencies>
+        <!-- CloudHSM JCE Provider SDK 5，由下方 maven-install-plugin 在 validate 阶段安装到本地 Maven 仓库 -->
+        <dependency>
+            <groupId>com.amazonaws</groupId>
+            <artifactId>cloudhsm-jce</artifactId>
+            <version>${cloudhsm.version}</version>
+        </dependency>
+    </dependencies>
+
+    <build>
+        <plugins>
+            <!-- 将 /opt/cloudhsm/java 下的 SDK Jar 安装到本地 Maven 仓库 -->
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-install-plugin</artifactId>
+                <version>3.2.0</version>
+                <executions>
+                    <execution>
+                        <id>install-cloudhsm-jce</id>
+                        <phase>validate</phase>
+                        <goals>
+                            <goal>install-file</goal>
+                        </goals>
+                        <configuration>
+                            <groupId>com.amazonaws</groupId>
+                            <artifactId>cloudhsm-jce</artifactId>
+                            <version>${cloudhsm.version}</version>
+                            <packaging>jar</packaging>
+                            <file>${cloudhsm.jar.path}</file>
+                            <generatePom>true</generatePom>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
+
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-compiler-plugin</artifactId>
+                <version>3.16.0</version>
+                <configuration>
+                    <release>25</release>
+                </configuration>
+            </plugin>
+
+            <!-- 将 SDK 静态打包进同一个可执行 Jar，运行时不再依赖 classpath 中的 SDK Jar -->
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-shade-plugin</artifactId>
+                <version>3.6.2</version>
+                <executions>
+                    <execution>
+                        <phase>package</phase>
+                        <goals>
+                            <goal>shade</goal>
+                        </goals>
+                        <configuration>
+                            <createDependencyReducedPom>false</createDependencyReducedPom>
+                            <finalName>cloudhsm-ml-dsa</finalName>
+                            <transformers>
+                                <transformer implementation="org.apache.maven.plugins.shade.resource.ManifestResourceTransformer">
+                                    <mainClass>com.example.cloudhsm.mldsa.MlDsaDemo</mainClass>
+                                    <manifestEntries>
+                                        <!-- SDK 通过 System.load 加载本地库，JDK 25 要求显式授权（JEP 472），否则打印告警 -->
+                                        <Enable-Native-Access>ALL-UNNAMED</Enable-Native-Access>
+                                    </manifestEntries>
+                                </transformer>
+                            </transformers>
+                            <filters>
+                                <!-- SDK Jar 带有签名文件，合并后签名失效，必须剔除；清单文件由上方 transformer 重新生成 -->
+                                <filter>
+                                    <artifact>*:*</artifact>
+                                    <excludes>
+                                        <exclude>META-INF/MANIFEST.MF</exclude>
+                                        <exclude>META-INF/*.SF</exclude>
+                                        <exclude>META-INF/*.DSA</exclude>
+                                        <exclude>META-INF/*.RSA</exclude>
+                                    </excludes>
+                                </filter>
+                            </filters>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
+        </plugins>
+    </build>
+</project>
