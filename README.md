@@ -2,14 +2,18 @@
 
 ## 一、背景
 
-## 二、环境说明
+## 二、基础环境说明
 
-环境需求如下：
+### 1、基础软件说明
 
-- 使用最新 JDK 25.0.5 以上版本，其网络库内置了 TLS 1.3 和 PQC 算法支持，在连接 AWS 服务 API 时候会自动启用 PQC 算法；具体发行版可以是 OpenJDK，也可以是 Amazon 的发行版 Corretto；
+为生成 ML-DSA 密钥，环境需求如下：
+
+- 使用最新 JDK 25.0.5 以上版本，其网络库内置了 TLS 1.3 和 PQC 算法支持，在连接 AWS 服务 API 时候会自动启用 PQC 算法；具体发行版可以是 OpenJDK，也可以是 Amazon 的 JDK 发行版 Corretto；
 - 使用 CloudHSM CLI 5.18.1 版本或更高；
 - 使用 CloudHSM JCE Provider SDK 5.18.1 版本或更高，并开启静态编译，将 SDK 打包到 Jar 中；
 - 最新版 Maven 构建。
+
+### 2、OpenSSL 库版本说明
 
 本文的测试环境为 Ubuntu 22.04 LTS。OpenSSL 从 3.5.0 版本开始内置 ML-DSA 算法，而各版本 Ubuntu 操作系统自带的 OpenSSL 版本如下：
 
@@ -21,9 +25,7 @@
 | 25.10 | questing | 3.5.3 | 是 |
 | 26.04 LTS | resolute | 3.5.5 | 是 |
 
-Ubuntu LTS 版本在生命周期内只向 OpenSSL 回移植安全补丁，不升级大版本，因此 Ubuntu 22.04 与 24.04 无法通过 `apt` 获得支持 ML-DSA 的 OpenSSL。
-
-本文的操作不需要升级 OpenSSL。系统自带的 OpenSSL 3.0 虽然无法解析 ML-DSA 公钥和证书，但不影响 CloudHSM CLI 和 SDK 工作：CloudHSM CLI 与 JCE Provider SDK 的 ML-DSA 运算都在 HSM 内完成，客户端程序也不链接系统的 OpenSSL 库。执行如下命令查看 CloudHSM CLI 的动态库依赖：
+Ubuntu LTS 版本在生命周期内只向 OpenSSL 实施安全补丁，不会升级大版本，因此 Ubuntu 22.04 与 24.04 无法通过 `apt` 升级 OpenSSL 获得支持 ML-DSA 的 OpenSSL。虽然如此，本文生成 ML-DSA 密钥并签名的是不需要升级 OpenSSL 的。系统自带的 OpenSSL 3.0 虽然无法解析 ML-DSA 公钥和证书，但不影响 CloudHSM CLI 和 SDK 工作生成密钥和签名：CloudHSM CLI 与 JCE Provider SDK 的 ML-DSA 运算都在 HSM 内完成，客户端程序也不链接系统的 OpenSSL 库。执行如下命令查看 CloudHSM CLI 的动态库依赖：
 
 ```shell
 ldd /opt/cloudhsm/bin/cloudhsm-cli
@@ -39,9 +41,20 @@ ldd /opt/cloudhsm/bin/cloudhsm-cli
 	/lib64/ld-linux-x86-64.so.2 (0x0000793cdb637000)
 ```
 
-可以看到，CloudHSM CLI 只依赖 C 运行库，不依赖 `libssl` 与 `libcrypto`。JCE Provider SDK 5.18.1 的 Jar 包内置的本地库 `native/libcloudhsm_jce.so` 同样不依赖这两个库。系统自带 OpenSSL 的版本只影响在 HSM 之外解析 ML-DSA 公钥、证书或进行软件验签。如果确实需要在本机执行这类操作，建议将 OpenSSL 3.5 编译安装到 `/opt` 下的独立目录，或在 Ubuntu 26.04 容器中运行，不要覆盖系统自带的 OpenSSL，以免影响 apt、OpenSSH 等依赖系统 OpenSSL 库的软件。
+可以看到，CloudHSM CLI 只依赖 C 运行库，不依赖 `libssl` 与 `libcrypto`。JCE Provider SDK 5.18.1 的 Jar 包内置的本地库 `native/libcloudhsm_jce.so` 同样不依赖这两个库。
 
-## 三、ML-DSA 密钥类型与参数集选择
+所以，关于 OpenSSL 版本的结论是：
+
+- 系统自带 OpenSSL 的版本不影响使用 CloudHSM 生成密钥、使用 CloudHSM 做签名；
+- 如果希望不调用 CloudHSM ，而是在加密机之外的应用代码中用 OpenSSL 库解析 ML-DSA 公钥、用 OpenSSL 库 + 公钥进行验签，那么此时才需要最新 OpenSSL 3.5以上版本。
+
+针对第二个场景，可不替换本机 OpenSSL 库，而是独立安装一个OpenSSL 3.5 版本，采用从源代码做编译并安装到 `/opt` 下的独立目录，这样不会覆盖系统自带的库。此外，也可以用容器方式，在本机启动一个 Ubuntu 26.04 容器，在其中运行 OpenSLL 软件库。
+
+### 3、JDK 版本说明
+
+【待补充】
+
+## 三、ML-DSA 密钥类型、参数集、与签名方式
 
 ### 1、ML-DSA 密钥类型说明
 
@@ -71,19 +84,93 @@ ML-DSA-65 在安全强度与签名体积之间较为均衡，适合大多数固�
 
 ### 3、密钥与签名的文件体积
 
-ML-DSA 三个参数集与传统 ECDSA P-256 算法的尺寸对比如下：
+ML-DSA 三个参数集与传统 ECDSA P-256、ECDSA P-384 算法的尺寸对比如下：
 
-| 对比 | ECDSA P-256 | ML-DSA-44 | ML-DSA-65 | ML-DSA-87 |
-| --- | --- | --- | --- | --- |
-| 公钥长度（字节） | 65 | 1312（约 20 倍） | 1952（约 30 倍） | 2592（约 40 倍） |
-| 私钥长度（字节） | 32 | 2560（80 倍） | 4032（126 倍） | 4896（153 倍） |
-| 签名长度（字节） | 64 | 2420（约 38 倍） | 3309（约 52 倍） | 4627（约 72 倍） |
+| 对比 | ECDSA P-256 | ECDSA P-384 | ML-DSA-44 | ML-DSA-65 | ML-DSA-87 |
+| --- | --- | --- | --- | --- | --- |
+| 公钥长度（字节） | 65 | 97 | 1312（约 20 倍） | 1952（约 30 倍） | 2592（约 40 倍） |
+| 私钥长度（字节） | 32 | 48 | 2560（80 倍） | 4032（126 倍） | 4896（153 倍） |
+| 签名长度（字节） | 64 | 96 | 2420（约 38 倍） | 3309（约 52 倍） | 4627（约 72 倍） |
 
-表中括号内的倍数是 ML-DSA 与 ECDSA P-256 相比的尺寸放大倍数，均按未经 ASN.1 封装的原始长度计算：ECDSA P-256 的公钥为 65 字节的非压缩椭圆曲线点，私钥为 32 字节的标量，签名为 r 与 s 两个 32 字节整数拼接而成的 64 字节；ML-DSA 的私钥长度为 FIPS 204 规定的完整编码格式，也是 CloudHSM 回显中 `key-length-bytes` 显示的长度。由于私钥始终保存在 HSM 内，对业务影响最大的是公钥和签名：以本文选用的 ML-DSA-65 为例，公钥约为 ECDSA P-256 的 30 倍，签名约为 52 倍。
+表中括号内的倍数是 ML-DSA 与 ECDSA P-256 相比的尺寸放大倍数，均按未经 ASN.1 封装的原始长度计算。ECDSA P-256 的公钥为 65 字节的非压缩椭圆曲线点，私钥为 32 字节的标量，签名为 r 与 s 两个 32 字节整数拼接而成的 64 字节；ECDSA P-384 的对应长度分别为 97 字节、48 字节和 96 字节。实际保存为 PEM、SubjectPublicKeyInfo、PKCS#8 或 DER 编码签名文件时，还会增加封装开销，其中 ECDSA DER 签名长度还会随 r、s 整数的最高位而略有变化。
+
+ML-DSA 的私钥长度为 FIPS 204 规定的完整编码格式，也是 CloudHSM 回显中 `key-length-bytes` 显示的长度。由于私钥始终保存在 HSM 内，对业务影响最大的是公钥和签名。以本文选用的 ML-DSA-65 为例，其安全类别以 AES-192 密钥搜索为参照，因此 ECDSA P-384 是经典安全强度更接近的体积参照；ML-DSA-65 的公钥约为 ECDSA P-384 的 20 倍，签名约为 34 倍。若与 ECDSA P-256 比较，其公钥约为 30 倍，签名约为 52 倍。
 
 改用 ML-DSA 后，固件包中携带的签名、设备中预置的验签公钥以及证书链的体积都会相应增大，在设备存储空间或传输带宽受限的场景下需要提前评估。
 
 下面转向使用 CloudHSM CLI 生成 ML-DSA 密钥。
+
+### 4、大文件签名计算方案选择
+
+#### (1) 对大文件做 SHA 摘要的方式不满足 MS-DLA 标准
+
+对小文件做签名时候，可以直接把整个文件用 `raw` 模式通过网络传给 CloudHSM，但此时单次签名的数据长度存在上限。本文实测 ML-DSA-65 密钥在 `raw` 模式下最多可以签名 12636 字节的数据，数据达到 12637 字节时，CLI 返回 `An error occurred while signing`，CLI 日志 `/opt/cloudhsm/run/cloudhsm-cli.log` 中记录的固件错误如下：
+
+```shell
+ML-DSA Sign operation received firmware error: Input data or parameter is not valid for this operation. Internal error code: 0x00000081
+```
+
+该文件大小上限未在官方文档中公布，可能随参数集、SDK 与固件版本变化。因此，对于大文件签名，例如固件升级包这类几十 MB 到几百 MB 的文件，应先对被签名文件做处理，然后再送给 CloudHSM的模式。
+
+过去用的比较多的是在应用层先计算 SHA-256 摘要再签名的做法，再以 `raw` 模式将整个摘要送进 CloudHSM 做签名，这样得到的签名是事实上是对 SHA256 摘要的签名。验签方在校验时候，必须按照预先约定的相同的摘要算法计算摘要。这种方式与标准 ML-DSA 验签流程不兼容，因此不推荐使用。
+
+#### (2) FIPS 204 中定义的两种对大文件签名的方法
+
+FIPS 204 中定义了两种方式，一种是外部 μ（External μ），另一种是 HashML-DSA（预哈希）。二者均采用 SHAKE-256 算法。
+
+SHAKE256 是 NIST 在 FIPS 202 标准（2015 年）中定义的一种可扩展输出函数（XOF，全称 Extendable-Output Function），属于 SHA-3 家族，底层采用 Keccak 海绵结构（Sponge Construction）。SHAKE256 的输出长度由调用方指定，可以是 32 字节、64 字节，也可以是任意更长的字节流。输出 64 字节就是 512 位（64 × 8 = 512），因此 FIPS 204 规定的 64 字节输出已经满足强度要求。
+
+预哈希变体 HashML-DSA 可使用不同的域分隔符，但 CloudHSM 目前不支持，此外 RFC 9881 标准也禁止在 X.509 证书中使用 HashML-DSA。因此，目前在 CloudHSM 上完成 ML-SDA 签名时候，必须选择 external mu 算法，并严格遵循 CloudHSM 的计算要求。 
+
+汇总处理文件做法如下：
+
+| 对比 | raw 直接签名 | external mu | 应用层先哈希再签名 |
+| --- | --- | --- | --- | --- |
+| 传给 CloudHSM 的数据 | 完整文件 | 64 字节的 μ | 文件的 SHA-256 等摘要 |
+| 文件大小限制 | 本文实测 12636 字节 | 无 | 无 |
+| 签名对象 | 文件本身 | 文件本身 | 摘要值，而非文件本身 |
+| 验签方式 | 标准 ML-DSA 验签 | 与 raw 相同 | 须按私有约定先计算摘要 |
+| 适用场景 | 几 KB 的小数据 | 大文件的独立签名文件 | 不推荐 |
+
+#### (3) 使用 OpenSSL 计算使用 SHAKE256 的 external-mu 模式
+
+> 注意：Ubuntu 22.04 自带的 OpenSSL 3.0 版本支持计算 SHAKE256 的 external-mu，因此本步骤不需要高版本 OpenSSL。
+
+`external-mu` 模式的依据来自 FIPS 204 中 ML-DSA 签名算法的内部结构。签名运算的第一步是将公钥和消息压缩为一个 64 字节的消息代表值 μ（mu），后续步骤只有 μ 与私钥共同参与运算，计算公式如下：
+
+```shell
+tr = SHAKE256(公钥, 64 字节)
+M' = 0x00 || 上下文长度 || 上下文 || 消息
+μ  = SHAKE256(tr || M', 64 字节)
+```
+
+其中 `0x00` 是纯 ML-DSA 模式的域分隔符，上下文（context）默认为空，此时上下文长度也为 `0x00`。计算 μ 只需要公钥，不涉及私钥，因此可以放在 CloudHSM 之外完成，CloudHSM 只接收 64 字节的 μ 并完成剩余的签名运算。这样生成的签名与 `raw` 模式对完整文件生成的签名属于同一种标准 ML-DSA 签名。验签方按标准 ML-DSA 算法对完整文件验签即可，不需要知道签名方使用了 `external-mu`。
+
+计算方式如下：
+
+```shell
+{
+    openssl asn1parse -inform PEM -in cli-ml-dsa-65-public.pem -strparse 17 -noout -out - 2>/dev/null |
+    openssl dgst -shake256 -xoflen 64 -binary
+    printf '\000\000'
+    cat firmware.bin
+} | openssl dgst -shake256 -xoflen 64 -binary > firmware.mu
+
+ls -l firmware.mu
+base64 -w0 firmware.mu; echo
+```
+
+上述命令按照前文公式依次完成以下工作：
+
+- `openssl asn1parse -strparse 17` 从 PEM 公钥中取出 1952 字节的原始公钥。偏移量 17 即本章第 3 节 `asn1parse` 回显中 BIT STRING 所在的位置，ML-DSA-44、ML-DSA-65、ML-DSA-87 三个参数集的公钥文件中该偏移量相同；
+- 第一个 `openssl dgst -shake256 -xoflen 64` 计算公钥的 64 字节哈希值 tr；
+- `printf '\000\000'` 输出域分隔符 `0x00` 和上下文长度 `0x00`，表示纯 ML-DSA 模式且上下文为空。签名方与验签方使用的上下文必须一致；
+- `cat firmware.bin` 以流式方式读入文件，不会把 300 MB 文件整体加载到内存；
+- 最后一个 `openssl dgst -shake256 -xoflen 64` 对以上拼接结果计算 64 字节的 μ。
+
+以上例子中，生成的的 external mu 文件是二进制格式，但为了方面在命令上打印查看，最后一步用 base64 编码输出查看，但文件依然保持二进制格式。
+
+至此，各方面基础知识已经就绪，现在开始生成密钥并做签名。
 
 ## 四、使用 CloudHSM CLI 生成 ML-DSA 密钥并做签名和校验
 
@@ -369,7 +456,7 @@ openssl asn1parse -in cli-ml-dsa-65-public.pem
 
 公钥格式和算法确认无误后，接下来进行签名测试。
 
-### 4、对某数据文件做签名测试
+### 4、对数据文件做签名测试、并使用 CloudHSM CLI 验签
 
 本节验证该密钥对可以正常签名和验签。为了便于在 Shell 中处理签名结果，这里改用 CloudHSM CLI 的单命令模式，通过环境变量 `CLOUDHSM_ROLE` 和 `CLOUDHSM_PIN` 传入登录信息。执行如下命令：
 
@@ -445,43 +532,9 @@ echo -n "hello ml-dsb" > bad.txt
 
 小文件的签名验签测试完成，下面介绍大体积文件的签名方法。
 
-### 5、对大体积文件做签名
+### 5、对大体积文件做签名、并使用 CloudHSM CLI 验签
 
-#### (1) 大文件签名算法选择
-
-上一节使用的 `raw` 模式会把整个文件通过网络传给 HSM，单次签名的数据长度存在上限。本文实测 ML-DSA-65 密钥在 `raw` 模式下最多可以签名 12636 字节的数据，数据达到 12637 字节时，CLI 返回 `An error occurred while signing`，CLI 日志 `/opt/cloudhsm/run/cloudhsm-cli.log` 中记录的固件错误如下：
-
-```shell
-ML-DSA Sign operation received firmware error: Input data or parameter is not valid for this operation. Internal error code: 0x00000081
-```
-
-该上限未在官方文档中公布，可能随参数集、SDK 与固件版本变化，不应在业务中依赖。对于固件升级包这类几十 MB 到几百 MB 的文件，应使用 `external-mu` 模式。
-
-`external-mu` 模式的依据来自 FIPS 204 中 ML-DSA 签名算法的内部结构。签名运算的第一步是将公钥和消息压缩为一个 64 字节的消息代表值 μ（mu），后续步骤只有 μ 与私钥共同参与运算，计算公式如下：
-
-```shell
-tr = SHAKE256(公钥, 64 字节)
-M' = 0x00 || 上下文长度 || 上下文 || 消息
-μ  = SHAKE256(tr || M', 64 字节)
-```
-
-其中 `0x00` 是纯 ML-DSA 模式的域分隔符，上下文（context）默认为空，此时上下文长度也为 `0x00`。计算 μ 只需要公钥，不涉及私钥，因此可以放在 HSM 之外完成，HSM 只接收 64 字节的 μ 并完成剩余的签名运算。这样生成的签名与 `raw` 模式对完整文件生成的签名属于同一种标准 ML-DSA 签名，验签方按标准 ML-DSA 算法对完整文件验签即可，不需要知道签名方使用了 `external-mu`。
-
-处理大文件还有其他几种做法，区别如下：
-
-| 对比 | raw 直接签名 | external mu | 应用层先哈希再签名 | PKCS#7 / CMS 签名 |
-| --- | --- | --- | --- | --- |
-| 传给 HSM 的数据 | 完整文件 | 64 字节的 μ | 文件的 SHA-256 等摘要 | 签名属性的 DER 编码 |
-| 文件大小限制 | 本文实测 12636 字节 | 无 | 无 | 无 |
-| 签名对象 | 文件本身 | 文件本身 | 摘要值，而非文件本身 | 包含文件摘要的签名属性 |
-| 验签方式 | 标准 ML-DSA 验签 | 与 raw 相同 | 须按私有约定先计算摘要 | 标准 CMS 验签 |
-| 适用场景 | 几 KB 的小数据 | 大文件的独立签名文件 | 不推荐 | 需要携带证书等元数据的签名包 |
-
-应用层先哈希再签名的做法，即先计算文件的 SHA-256 摘要，再以 `raw` 模式对摘要签名。这样得到的签名是对摘要的签名，验签方必须预先约定摘要算法并先计算摘要，与标准 ML-DSA 验签流程不兼容，因此不推荐使用。另外，FIPS 204 中定义的预哈希变体 HashML-DSA 使用不同的域分隔符，CloudHSM 目前不支持，RFC 9881 也禁止在 X.509 证书中使用 HashML-DSA。如果签名结果需要封装为 PKCS#7 格式并携带签名证书，请参考第六章。
-
-下面使用 `external-mu` 方式对大文件签名。
-
-#### (2) 对大文件计算 μ 并使用 CloudHSM CLI 生成签名
+#### (1) 对大文件计算 SHAKE256 获得 external-mu
 
 首先生成一个 300 MB 的测试文件，模拟固件升级包。执行如下命令：
 
@@ -496,7 +549,7 @@ ls -lh firmware.bin
 -rw-rw-r-- 1 ubuntu ubuntu 300M Dec 11 13:47 firmware.bin
 ```
 
-接下来在 HSM 之外计算 μ。该步骤使用本章第 3 节导出的公钥文件 `cli-ml-dsa-65-public.pem`。执行如下命令：
+接下来在 CloudHSM 之外使用 OpenSSL 库计算 μ（本算法只需 Ubuntu 22.04 自带 OpenSSL 3.0 版本即可）。该步骤需要使用本章第 3 节从 CloudHSM 中导出的 ML-DSA 的公钥文件，文件名是 `cli-ml-dsa-65-public.pem`。构建如下命令：
 
 ```shell
 {
@@ -517,17 +570,11 @@ base64 -w0 firmware.mu; echo
 2LhraDrAX4n5QyCXMTzS0COwVfVouS9XrmCRAVZMqf9ZP5/53EYUahwN4x8I242WTz9gjQjlFnWZldWqnyyEEQ==
 ```
 
-上述命令按照前文公式依次完成以下工作：
+> 无论原始文件多大，计算结果 μ 都只有 64 字节。这一步只用到 SHAKE256 哈希和 ASN.1 解析，不涉及 ML-DSA 算法本身，因此 Ubuntu 22.04 自带的 OpenSSL 3.0.2 即可完成，不需要升级 OpenSSL。
 
-- `openssl asn1parse -strparse 17` 从 PEM 公钥中取出 1952 字节的原始公钥。偏移量 17 即本章第 3 节 `asn1parse` 回显中 BIT STRING 所在的位置，ML-DSA-44、ML-DSA-65、ML-DSA-87 三个参数集的公钥文件中该偏移量相同；
-- 第一个 `openssl dgst -shake256 -xoflen 64` 计算公钥的 64 字节哈希值 tr；
-- `printf '\000\000'` 输出域分隔符 `0x00` 和上下文长度 `0x00`，表示纯 ML-DSA 模式且上下文为空。签名方与验签方使用的上下文必须一致；
-- `cat firmware.bin` 以流式方式读入文件，不会把 300 MB 文件整体加载到内存；
-- 最后一个 `openssl dgst -shake256 -xoflen 64` 对以上拼接结果计算 64 字节的 μ。
+#### (2) 生成签名
 
-无论原始文件多大，计算结果 μ 都只有 64 字节。这一步只用到 SHAKE256 哈希和 ASN.1 解析，不涉及 ML-DSA 算法本身，因此 Ubuntu 22.04 自带的 OpenSSL 3.0.2 即可完成，不需要升级 OpenSSL。
-
-然后将 μ 交给 HSM 签名，参数 `--data-type` 改为 `external-mu`。执行如下命令：
+然后将 μ 交给 CloudHSM 签名，参数 `--data-type` 指定 `external-mu`。执行如下命令：
 
 ```shell
 /opt/cloudhsm/bin/cloudhsm-cli crypto sign ml-dsa \
@@ -546,13 +593,7 @@ ls -l firmware.sig
 -rw-rw-r-- 1 ubuntu ubuntu 3309 Dec 11 13:47 firmware.sig
 ```
 
-签名长度为 3309 字节，与文件大小无关。`--data-path` 参数直接读取二进制的 μ 文件；也可以改用 `--data` 参数传入 μ 的 Base64 编码，二者效果相同。
-
-使用 `external-mu` 方式时需要注意以下风险：
-
-- μ 的计算发生在 HSM 之外，HSM 无法判断 μ 对应的是哪个文件。能够调用签名私钥的 Crypto User 可以对任意 μ 签名，因此需要在签名流水线中对待签名文件做审批与留痕，并按最小权限原则控制私钥的使用者；
-- 计算 μ 时使用的公钥必须与签名私钥配对。如果误用其他公钥计算 tr，HSM 仍会返回签名，但该签名无法通过验签。正式发布前，应按照下文的方法对完整文件验签一次；
-- 签名方与验签方必须使用相同的上下文。本文使用空上下文，如果业务使用非空上下文来区分签名用途，需要相应修改 `printf` 输出的上下文长度与上下文内容。
+签名长度为 3309 字节，与文件大小无关。注意以上例子中，`--data-path` 参数是读取二进制格式的 μ 文件；如果之前转换了 Base64 编码，那么这里需要改用 `--data` 参数传入 Base64 编码，二者效果相同。
 
 签名生成后，接下来使用 CloudHSM CLI 校验签名。
 
@@ -610,32 +651,44 @@ printf '\001' | dd of=firmware-bad.bin bs=1 seek=157286400 conv=notrunc 2>/dev/n
 }
 ```
 
-HSM 侧验签确认了签名与 μ 的对应关系，下面再用 CloudHSM 之外的标准实现进行校验。
+CloudHSM 侧验签确认了签名与 μ 的对应关系，下面再用 CloudHSM 之外的标准实现进行校验。
 
-#### (4) 使用纯 OpenSSL（要求 3.5.0 以上版本）基于公钥校验签名
+### 6、使用纯 OpenSSL（要求 3.5.0 以上版本）基于公钥文件做验签
 
-本节验证该签名能被 CloudHSM 之外的标准 ML-DSA 实现识别。设备端或第三方验签程序通常不使用 CloudHSM，而是直接用公钥对完整文件验签。本文在 Ubuntu 26.04 容器中使用其自带的 OpenSSL 3.5.5，以纯 ML-DSA 模式对完整的 300 MB 文件验签，该方式不涉及 μ 的计算。执行如下命令：
+以上例子对小体积数据文件（raw模式传入）、大体积数据文件（external mu 模式计算 SHAKE-256）都是采用的 CloudHSM CLI 来连接加密机做验签。ML-DSA 标准也允许不通过加密机，只在 OpenSSL 层面基于公钥做验签。这类需求因为设备端或第三方验签程序通常是终端设备，位于外部的网络环境、甚至是离线断网的环境，由此就不能连接到 CloudHSM 核心应用。因此这种场景校验时候，需要由高版本的 OpenSSL 来完成，要求版本大于 3.5，即可在本地完成离线校验。
+
+本文前边所有实验运行环境是在 Ubuntu 22.04 的操作系统中，前文介绍过不方便升级本机 OpenSSL，因此选择在本机操作系统上，临时启动一个容器环境，容器镜像是 Ubuntu 26.04 系统，此镜像中系统自带的 OpenSSL 是 3.5.5 版本，满足对 ML-DSA 模式验签。
+
+注意：OpenSSL 对 ML-DSA 的验签过程，不涉及 μ 的计算。
+
+执行如下命令：
 
 ```shell
 docker run --rm -v "$PWD":/work -w /work ubuntu:26.04 bash -c "
     apt-get update -qq >/dev/null 2>&1 && apt-get install -y -qq openssl >/dev/null 2>&1
     openssl version
+    # 未改动的原始文件
     openssl pkeyutl -verify -pubin -inkey cli-ml-dsa-65-public.pem -rawin -in firmware.bin -sigfile firmware.sig
+    # 前一个实验改动过几个字节的文件
     openssl pkeyutl -verify -pubin -inkey cli-ml-dsa-65-public.pem -rawin -in firmware-bad.bin -sigfile firmware.sig"
 ```
 
 返回结果如下：
 
 ```shell
-OpenSSL 3.5.5 27 Jan 2026 (Library: OpenSSL 3.5.5 27 Jan 2026)
-Signature Verified Successfully
-Signature Verification Failure
+OpenSSL 3.5.5 27 Jan 2026 (Library: OpenSSL 3.5.5 27 Jan 2026) # 验证 OpenSSL 版本
+Signature Verified Successfully # 原始文件校验成功
+Signature Verification Failure  # 改动过几个字节的文件校验失败
 4007FA31B0770000:error:030000EA:digital envelope routines:EVP_DigestVerify:provider signature failure:../crypto/evp/m_sigver.c:779:ML-DSA-65 digest_verify:
 ```
 
-OpenSSL 3.5.5 对原始文件验签成功，对篡改后的文件验签失败。这说明 HSM 以 `external-mu` 方式生成的签名就是对完整文件的标准 ML-DSA 签名，设备端只需预置 ML-DSA 公钥，即可使用任意支持 FIPS 204 的密码库验签。系统自带 OpenSSL 版本低于 3.5.0 的环境，例如 Ubuntu 22.04，可以参照第二章的建议使用容器或独立安装目录中的 OpenSSL 3.5。
+OpenSSL 3.5.5 对原始文件验签成功，对篡改后的文件验签失败。结果符合预期。
 
-以上完成了使用 CloudHSM CLI 生成 ML-DSA 密钥对、导出公钥，以及对小文件和大文件的签名验签测试。下面转向使用 Java 代码通过 JCE Provider SDK 生成 ML-DSA 密钥。
+以上过程表现出 CloudHSM 以 `external-mu` 方式对大尺寸文件生成的签名，也就是对完整文件的标准 ML-DSA 签名，设备端只需预置 ML-DSA 公钥 + 高版本 OpenSSL 库，即可完成验签。
+
+综上所述，以上动手实验用容器方式启动 Ubuntu 26.04 的方法，适合研发环境和测试环境。在生产环境中，如果整个应用系统生态中操作系统自带的 OpenSSL 版本低，为了用 OpenSSL 做验签，建议独立编译安装一个 OpenSSL 到自定义目录，而不要覆盖操作系统自带 OpenSSL 版本，以免整个 OS 出现问题。
+
+下个章节介绍使用 Java 代码通过 JCE Provider SDK 生成 ML-DSA 密钥。
 
 ## 五、使用 Java 代码通过 JCE Provider SDK 生成 ML-DSA 密钥并做签名和校验
 
