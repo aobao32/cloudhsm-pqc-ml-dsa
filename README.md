@@ -1,6 +1,65 @@
-# 在 CloudHSM 上使用 PQC 量子安全算法 ML-DSA 密钥做签名和校验
+# 在 CloudHSM 上使用 PQC 量子安全算法 ML-DSA 密钥签名并实现 PKCS7/CMS 封装
 
 ## 一、背景
+
+### 1、迁移到 PQC 算法的重要性
+
+当前广泛使用的公钥密码算法，包括 RSA、ECDH、ECDSA 和 EdDSA，其安全性建立在整数分解或离散对数问题之上。规模足够大且能够用于密码分析的量子计算机（Cryptographically Relevant Quantum Computer，CRQC）可以利用 Shor 算法攻破这些算法，使其无法继续保障数据机密性和数字签名真实性。
+
+传统数字签名算法失效后，攻击者可能伪造软件、OTA 固件升级包、代码签名文件和设备证书。根 CA、固件验签根等长期信任根一旦部署到大量设备，更换过程通常涉及新密钥预置、双签名过渡、旧密钥撤销和存量设备升级，对整个业务影响较大。虽然目前没有公开证据表明 CRQC 已经出现，但信任根的迁移周期可能长达数年，因此迁移工作必须提前启动。
+
+后量子密码（Post-Quantum Cryptography，PQC），也称抗量子密码（Quantum-Resistant Cryptography），是指设计用于同时抵御经典计算机和量子计算机攻击的密码算法。PQC 不依赖量子硬件，仍然可以在普通计算机上运行，但采用了目前已知量子算法无法高效求解的数学问题，例如格问题和基于哈希函数的构造。
+
+PQC 迁移的目标，是在 CRQC 出现之前替换不具备抗量子能力的传统公钥算法。这些算法目前尚未被经典计算机实际破解，但未来可能无法继续提供安全保障。增加 RSA 密钥长度或改用更高强度的椭圆曲线只能增强经典安全性，不能解决量子计算带来的风险。
+
+数据机密性场景需要优先应对“先采集、后破解”（Harvest Now, Decrypt Later，HNDL）风险。攻击者现在可以截获并保存 TLS 加密流量、加密文件或被公钥封装的密钥，未来再利用量子计算能力破解密钥建立过程并恢复历史明文。因此，具有长期保密要求的数据应优先将密钥交换和密钥封装迁移到 ML-KEM 或后量子混合方案。数字签名不涉及解密历史数据，其对应风险是量子计算机出现后伪造新的签名，因此长期信任根同样需要提前迁移。
+
+NIST IR 8547 已给出明确的迁移时间表：RSA、ECDSA、EdDSA 签名以及 DH、ECDH 密钥建立算法计划在 2030 年后进入弃用阶段，并在 2035 年后禁用。组织需要提前完成算法盘点、迁移规划、兼容性验证和分阶段替换，不能将迁移工作推迟到传统算法被正式禁用时再开始。
+
+截至 2026 年 12 月，主要国家和地区已经给出如下 PQC 迁移要求或政策时间表。不同文件的法律效力和适用范围并不相同，其中既包括政府内部的强制要求，也包括面向企业和关键基础设施的政策建议，不能将所有时间表都理解为普遍适用的法律期限。
+
+| 国家或地区 | 文件性质与适用范围 | 主要迁移要求 |
+| --- | --- | --- |
+| 美国 | NIST IR 8547 给出的标准迁移路线，主要影响美国联邦系统以及采用 NIST 认可密码标准的产品和行业 | 立即开展算法盘点和风险排序；RSA、ECDSA、EdDSA、DH 和 ECDH 计划在 2030 年后弃用，2035 年后禁用 |
+| 欧盟 | 欧盟委员会建议和 NIS Cooperation Group 协调实施路线图，面向成员国政府及关键基础设施 | 所有成员国应在 2026 年底前启动 PQC 迁移；关键基础设施应尽快完成迁移，最迟不得晚于 2030 年底 |
+| 英国 | NCSC 迁移指导，面向政府、关键国家基础设施和其他组织，不是统一适用于所有企业的法律禁令 | 2028 年前完成密码资产发现和初始计划；2031 年前完成最高优先级迁移；2035 年前完成全部系统、服务和产品迁移 |
+| 加拿大 | Security Policy Implementation Notice，适用于使用密码技术的加拿大联邦政府信息系统，并设有合规监督 | 2026 年 4 月前提交初始计划、开始年度报告并在新采购中加入 PQC 条款；2028 年 4 月前完成主要资产识别并开始迁移；2031 年底前完成高优先级系统，2035 年底前完成其余系统 |
+| 澳大利亚 | ASD 的 Information Security Manual 配套指导，属于面向采用 ISM 的组织的安全建议 | 2026 年底前形成迁移计划；2028 年底前从关键系统和长期敏感数据开始迁移；2030 年底前完成迁移并停止使用 RSA、DH、ECDH 和 ECDSA 等传统非对称算法 |
+
+对于同时面向多个国家或地区的云服务、物联网设备和软件产品，应以实际适用要求中最早的期限为迁移基线，并优先处理长期保密数据、固件验签根、代码签名和难以升级的存量设备。迁移方案还应保留密码敏捷性，避免将业务实现固定绑定到某一种算法或参数集。
+
+本文聚焦签名场景，介绍如何使用 AWS CloudHSM Client SDK 5 和 JCE Provider SDK，在 HSM 内生成并使用 ML-DSA 私钥完成签名和 PKCS7/CMS 封装。
+
+### 2、ML-DSA 与 ML-KEM
+
+ML-DSA 与 ML-KEM 都是 NIST 在 2024 年发布的基于模格（Module Lattice）的后量子算法，但二者解决的是两类不同的问题。ML-DSA（FIPS 204）是数字签名算法，用于证明数据由谁签发以及签发后是否被篡改，替代 RSA、ECDSA 和 EdDSA 等传统签名算法。ML-KEM（Module-Lattice-Based Key-Encapsulation Mechanism，FIPS 203）是密钥封装机制，用于在通信双方之间安全建立共享密钥，替代 ECDH/ECDHE 等传统密钥建立方式，以及使用 RSA-OAEP 传输或封装对称密钥的场景。
+
+二者的主要差异整理如下表：
+
+| 对比 | ML-DSA | ML-KEM |
+| --- | --- | --- |
+| 标准 | NIST FIPS 204 | NIST FIPS 203 |
+| 用途 | 数字签名与验签，提供身份认证和完整性保护 | 建立共享密钥，提供机密性保护 |
+| 替代的传统算法 | RSA 签名、ECDSA、EdDSA | ECDH/ECDHE，以及用于传输或封装对称密钥的 RSA-OAEP |
+| 私钥执行的操作 | 签名（Sign） | 解封装（Decapsulate） |
+| 公钥执行的操作 | 验签（Verify） | 封装（Encapsulate），输出密文与共享密钥 |
+| 参数集与安全类别 | ML-DSA-44（类别 2）、ML-DSA-65（类别 3）、ML-DSA-87（类别 5） | ML-KEM-512（类别 1）、ML-KEM-768（类别 3）、ML-KEM-1024（类别 5） |
+| 标准数据长度示例 | ML-DSA-65 公钥 1952 字节，签名 3309 字节 | ML-KEM-768 封装公钥 1184 字节，密文 1088 字节 |
+| 量子威胁特征 | 未来可能伪造签名，长期信任根需提前迁移 | 存在“先采集、后破解”风险，长期保密数据需优先迁移 |
+| 典型场景 | 固件签名、代码签名、证书签发、TLS 证书认证 | TLS 1.3 混合密钥交换、密钥传输与数字信封 |
+| CloudHSM 支持情况 | 已支持，需 hsm2m.medium 与 Client SDK 5.18.0 及以上 | 暂不支持，可使用 AWS KMS 的 ML-KEM 密钥 |
+
+需要注意，ML-KEM 不能像 RSA-OAEP 那样直接加密一段数据。封装操作会生成一个 32 字节的共享密钥和一段封装密文，接收方使用私钥解封装该密文后得到相同的共享密钥。业务需要使用公钥保护数据时，应先通过 ML-KEM 建立共享密钥，再经过 HKDF 等密钥派生函数处理，并使用 AES-GCM 等对称算法加密实际数据。这种设计称为 KEM-DEM（Key Encapsulation Mechanism–Data Encapsulation Mechanism）结构。
+
+综上所述，判断一项业务需要哪一种算法，取决于非对称密钥的用途：使用私钥签名、公钥验签的，迁移目标是 ML-DSA；使用公钥封装共享密钥、私钥解封装的，迁移目标是 ML-KEM。
+
+AES、HMAC 和 KDF 等对称密码或基于哈希函数的机制受量子计算的影响较小，NIST IR 8547 未将其列入此次公钥密码迁移范围，AES-128 仍属于 NIST 认可算法；如果需要满足 CNSA 2.0 等更严格的安全要求，则应使用 AES-256。但对称密钥如果通过 ECDH 或 RSA 建立，密钥建立环节仍需迁移到 ML-KEM。
+
+### 3、CloudHSM 对 PQC 算法的支持
+
+截至 2026 年 12 月，AWS CloudHSM 已在 hsm2m.medium 机型上支持 ML-DSA（Module-Lattice-Based Digital Signature Algorithm，NIST FIPS 204），但尚不支持 ML-KEM。ML-DSA 需要使用 AWS CloudHSM Client SDK 5.18.0 或更高版本，FIPS 模式和非 FIPS 模式集群均可使用。
+
+AWS CloudHSM 支持 ML-DSA-44、ML-DSA-65 和 ML-DSA-87 三个参数集。签名时既可以直接传入原始数据，也可以传入预先计算的 64 字节外部 μ（external μ）值。
 
 ## 二、ML-DSA 密钥类型、参数集、与签名方式
 
@@ -60,11 +119,11 @@ ML-DSA Sign operation received firmware error: Input data or parameter is not va
 
 该文件大小上限未在官方文档中公布，可能随参数集、SDK 与固件版本变化。因此，对于大文件签名，例如固件升级包这类几十 MB 到几百 MB 的文件，应先对被签名文件做处理，然后再送给 CloudHSM的模式。
 
-过去用的比较多的是在应用层先计算 SHA-256 摘要再签名的做法，再以 `raw` 模式将整个摘要送进 CloudHSM 做签名，这样得到的签名是事实上是对 SHA256 摘要的签名。验签方在校验时候，必须按照预先约定的相同的摘要算法计算摘要。这种方式与标准 ML-DSA 验签流程不兼容，因此不推荐使用。
+过去用的比较多的是在应用层先计算 SHA-256 摘要的做法，再以 `raw` 模式将整个摘要送进 CloudHSM 做签名，这样得到的签名事实上是对 SHA-256 摘要的签名。验签方在校验时候，必须按照预先约定的相同的摘要算法计算摘要。这种方式与标准 ML-DSA 验签流程不兼容，因此不推荐使用。
 
 #### (2) FIPS 204 中定义的两种对大文件签名的方法
 
-FIPS 204 中定义了两种方式，一种是外部 μ（External μ），另一种是 HashML-DSA（预哈希）。二者均采用 SHAKE-256 算法。
+FIPS 204 中定义了两种方式，一种是外部 μ（External μ），另一种是 HashML-DSA（预哈希）。External μ 固定使用 SHAKE256；HashML-DSA 的预哈希函数可以是 SHA-256、SHA-512、SHAKE128 等多种。
 
 SHAKE256 是 NIST 在 FIPS 202 标准（2015 年）中定义的一种可扩展输出函数（XOF，全称 Extendable-Output Function），属于 SHA-3 家族，底层采用 Keccak 海绵结构（Sponge Construction）。SHAKE256 的输出长度由调用方指定，可以是 32 字节、64 字节，也可以是任意更长的字节流。输出 64 字节就是 512 位（64 × 8 = 512），因此 FIPS 204 规定的 64 字节输出已经满足强度要求。
 
@@ -128,7 +187,7 @@ base64 -w0 firmware.mu; echo
 
 - 使用最新 JDK 25.0.5 以上版本，其网络库内置了 TLS 1.3 和 PQC 算法支持，在连接 AWS 服务 API 时候会自动启用 PQC 算法；具体发行版可以是 OpenJDK，也可以是 Amazon 的 JDK 发行版 Corretto；
 - 使用 CloudHSM CLI 5.18.1 版本或更高；
-- 使用 CloudHSM JCE Provider SDK 5.18.1 版本或更高，并开启静态编译，将 SDK 打包到 Jar 中；
+- 使用 CloudHSM JCE Provider SDK 5.18.1 版本或更高，并采用静态打包，将 SDK 打包到 Jar 中；
 - 最新版 Maven 构建。
 
 ### 2、OpenSSL 库版本说明
@@ -143,7 +202,7 @@ base64 -w0 firmware.mu; echo
 | 25.10 | questing | 3.5.3 | 是 |
 | 26.04 LTS | resolute | 3.5.5 | 是 |
 
-Ubuntu LTS 版本在生命周期内只向 OpenSSL 实施安全补丁，不会升级大版本，因此 Ubuntu 22.04 与 24.04 无法通过 `apt` 升级 OpenSSL 获得支持 ML-DSA 的 OpenSSL。虽然如此，本文生成 ML-DSA 密钥并签名是不需要升级 OpenSSL 的。系统自带的 OpenSSL 3.0 虽然无法解析 ML-DSA 公钥和证书，但不影响 CloudHSM CLI 和 SDK 工作生成密钥和签名：CloudHSM CLI 与 JCE Provider SDK 的 ML-DSA 运算都在 HSM 内完成，客户端程序也不链接系统的 OpenSSL 库。执行如下命令查看 CloudHSM CLI 的动态库依赖：
+Ubuntu LTS 版本在生命周期内只向 OpenSSL 实施安全补丁，不会升级大版本，因此 Ubuntu 22.04 与 24.04 无法通过 `apt` 升级 OpenSSL 获得支持 ML-DSA 的 OpenSSL。虽然如此，本文生成 ML-DSA 密钥并签名是不需要升级 OpenSSL 的。系统自带的 OpenSSL 3.0 虽然无法解析 ML-DSA 公钥和证书，但不影响 CloudHSM CLI 和 SDK 生成密钥和签名：CloudHSM CLI 与 JCE Provider SDK 的 ML-DSA 运算都在 HSM 内完成，客户端程序也不链接系统的 OpenSSL 库。执行如下命令查看 CloudHSM CLI 的动态库依赖：
 
 ```shell
 ldd /opt/cloudhsm/bin/cloudhsm-cli
@@ -172,20 +231,20 @@ ldd /opt/cloudhsm/bin/cloudhsm-cli
 
 调用 CloudHSM 有两层问题需要解决：
 
-- Java 应用程序如何连接 CloudHSM 的 API，这个 TLS 连接是否支持 PQC 算法;
+- Java 应用程序如何连接 AWS 服务的 API（如 KMS、S3），这个 TLS 连接是否支持 PQC 算法；
 - 在 CloudHSM 加密机内如何生成 ML-DSA 密钥并签名。
 
-需要区分的是，JDK 的版本是否内置后量子 TLS（PQ-TLS），影响的是应用通过 JSSE 连接到 CloudHSM 的 API 端点时候发起或接收的 TLS 连接，这是一个网络通道需求。第二点 CloudHSM 上的 ML-DSA 运算在 CloudHSM 内完成，并不依赖当前 JDK 是否支持 PQC 算法。所以二者是两个独立问题。虽然如此，第二点，JDK 的版本也有最低要求，受到整个 CloudHSM JCE Provider SDK 5.18.0 最低版本要求是 JDK 17。
+需要区分的是，JDK 的版本是否内置后量子 TLS（PQ-TLS），影响的是应用通过 JSSE 连接到 AWS 服务 API 端点时候发起或接收的 TLS 连接，这是一个网络通道需求；JCE Provider 与 HSM 之间的数据通道由 SDK 本地库自行建立，不经过 JSSE，与 JDK 版本无关。第二点 CloudHSM 上的 ML-DSA 运算在 CloudHSM 内完成，并不依赖当前 JDK 是否支持 PQC 算法。所以二者是两个独立问题。虽然如此，第二点，JDK 的版本也有最低要求，CloudHSM JCE Provider SDK 5.18 系列要求的最低版本是 JDK 17。
 
-如果选择 JDK 17 版本的话，由于内置的 JSSE 网络库是不支持 PQC 算法的，因此连接到 CloudHSM API 是不安全的。此时可以使用 AWS SDK for Java 2.x 的 AWS CRT HTTP 客户端（2.35.11 及以上版本默认启用 PQ-TLS），这样建立 TLS 的过程不再由 JDK 17 的 JSSE 负责，而是改由 AWS CRT 实现。此时的集成工作更加麻烦，只添加 pom.xml 依赖不会改变 AWS SDK 的行为，而是代码里要用 `AwsCrtAsyncHttpClient.builder().build()` 构建 HTTP 客户端，并传给 KMS、S3 等服务客户端的 `.httpClient(...)`，才会走让当前 JDK 的网络连接满足 PQC 算法要求。这一个步骤会带来显著的应用程序改造需求。所以选择支持 PQC 的 JDK 版本意味着更少的改动。
+如果选择 JDK 17 版本的话，由于内置的 JSSE 网络库是不支持 PQC 算法的，因此连接 AWS 服务 API 时无法使用 PQ-TLS，存在“先截获、后解密”的风险。此时可以使用 AWS SDK for Java 2.x 的 AWS CRT HTTP 客户端（2.35.11 及以上版本默认启用 PQ-TLS），这样建立 TLS 的过程不再由 JDK 17 的 JSSE 负责，而是改由 AWS CRT 实现。此时的集成工作更加麻烦，只添加 pom.xml 依赖不会改变 AWS SDK 的行为，而是代码里要用 `AwsCrtAsyncHttpClient.builder().build()` 构建 HTTP 客户端，并传给 KMS、S3 等服务客户端的 `.httpClient(...)`，才能使网络连接满足 PQC 算法要求。这一个步骤会带来显著的应用程序改造需求。所以选择支持 PQC 的 JDK 版本意味着更少的改动。
 
 此外，选择 JDK 版本的另一个考量点是长期支持（Long-Term Support，LTS）版本。OpenJDK 项目本身不对某个版本承诺长期维护，LTS 是 Oracle、Amazon、Red Hat 等发行方提供的支持承诺，各发行方均将 8、11、17、21、25 作为 LTS 版本，自 17 起按每两年一个 LTS 的节奏发布。Amazon Corretto 的 LTS 版本按季度提供性能与安全更新，并在季度周期之外发布紧急安全修复。所以选择 JDK 版本不能光考虑 PQC 支持，也要考虑 LTS 长周期支持。
 
-综上所述，确认最低 JDK 版本的刚需是来自 JCE Provider SDK 5.18 系列要求的 JDK 17。在不改动网络连接代码的情况下，强烈选择高版本 JDK 25（OpenJDK 25.0.5）版本，内置了最新 TLS 库，满足以 TLS 1.3 和 PQC 算法连接到 AWS API。否则只选择最低 JDK 17 的话，还需要引入 AWS CRT 并改动网络连接池，工作量较大，因此不推荐 JDK 17版本。
+综上所述，确认最低 JDK 版本的刚需是来自 JCE Provider SDK 5.18 系列要求的 JDK 17。在不改动网络连接代码的情况下，强烈推荐选择高版本 JDK 25（OpenJDK 25.0.5）版本，内置了最新 TLS 库，满足以 TLS 1.3 和 PQC 算法连接到 AWS API。否则只选择最低 JDK 17 的话，还需要引入 AWS CRT 并改动网络连接池，工作量较大，因此不推荐 JDK 17版本。
 
 综合对比如下：
 
-| JDK 版本 | 代码兼容性 需要改造应用代码 | 满足 JCE Provider SDK 最低版本要求 | JDK 自身 JSSE PQC 支持 | 需要额外使用 AWS CRT改动网络栈 | 推荐 |
+| JDK 版本 | 现有 JDK 8 应用代码是否需要改造 | 满足 JCE Provider SDK 最低版本要求 | JDK 自身 JSSE PQC 支持 | 需要额外使用 AWS CRT改动网络栈 | 推荐 |
 | --- | --- | --- | --- | --- | --- |
 | 8或11 | 不用改造 | 否 | 否 | N/A |  |
 | 17或21 | 需要改造 | 是 | 否 | 是 | |
@@ -197,7 +256,7 @@ ldd /opt/cloudhsm/bin/cloudhsm-cli
 
 ### 1、集群初始化和连接
 
-假设已经创建好 CloudHSM，并完成了设备激活，同时创建了用于操作密钥的普通权限用户 `user01`。现在以 `user01` 身份登陆。
+假设已经创建好 CloudHSM，并完成了设备激活，同时创建了用于操作密钥的普通权限用户 `user01`。现在以 `user01` 身份登录。
 
 ML-DSA 密钥只能在 hsm2m.medium 机型的集群上生成，CloudHSM CLI 的版本须为 5.18.0 或更高。执行如下命令确认 CLI 版本与 HSM 工作模式：
 
@@ -676,11 +735,11 @@ CloudHSM 侧验签确认了签名与 μ 的对应关系，下面再用 CloudHSM 
 
 ### 6、离线环境使用 OpenSSL（要求 3.5.0 以上版本）基于公钥做验签（模拟设备本地不连接 CloudHSM）
 
-以上例子对小体积数据文件（raw模式传入）、大体积数据文件（external mu 模式计算 SHAKE-256）的验签都是采用的 CloudHSM CLI 来连接加密机做验签。ML-DSA 标准也允许不通过加密机，只在 OpenSSL 层面基于公钥做验签。这类需求因为设备端或第三方验签程序通常是终端设备，位于外部的网络环境、甚至是离线断网的环境，由此就不能连接到 CloudHSM 核心应用。因此这种场景校验时候，需要由高版本的 OpenSSL 来完成，要求版本大于 3.5，即可在本地完成离线校验。
+以上例子对小体积数据文件（raw模式传入）、大体积数据文件（external mu 模式计算 SHAKE-256）的验签都是采用的 CloudHSM CLI 来连接加密机做验签。ML-DSA 标准也允许不通过加密机，只在 OpenSSL 层面基于公钥做验签。这类需求因为设备端或第三方验签程序通常是终端设备，位于外部的网络环境、甚至是离线断网的环境，由此就不能连接到 CloudHSM 核心应用。因此这种场景校验时候，需要由高版本的 OpenSSL 来完成，要求版本为 3.5.0 及以上，即可在本地完成离线校验。
 
 本文前边所有实验运行环境是在 Ubuntu 22.04 的操作系统中，前文介绍过不方便升级本机 OpenSSL，因此选择在本机操作系统上，临时启动一个容器环境，容器镜像是 Ubuntu 26.04 系统，此镜像中系统自带的 OpenSSL 是 3.5.5 版本，满足对 ML-DSA 模式验签。
 
-注意：OpenSSL 对 ML-DSA 的验签过程，不涉及 μ 的计算。
+注意：使用 OpenSSL 对 ML-DSA 验签时，不需要手工计算 μ，OpenSSL 会按标准流程在内部完成。
 
 执行如下命令：
 
@@ -690,7 +749,7 @@ docker run --rm -v "$PWD":/work -w /work ubuntu:26.04 bash -c "
     openssl version
     # 未改动的原始文件
     openssl pkeyutl -verify -pubin -inkey cli-ml-dsa-65-public.pem -rawin -in firmware.bin -sigfile firmware.sig
-    # 前一个实验改动过几个字节的文件
+    # 前一个实验改动过一个字节的文件
     openssl pkeyutl -verify -pubin -inkey cli-ml-dsa-65-public.pem -rawin -in firmware-bad.bin -sigfile firmware.sig"
 ```
 
@@ -699,7 +758,7 @@ docker run --rm -v "$PWD":/work -w /work ubuntu:26.04 bash -c "
 ```shell
 OpenSSL 3.5.5 27 Jan 2026 (Library: OpenSSL 3.5.5 27 Jan 2026) # 验证 OpenSSL 版本
 Signature Verified Successfully # 原始文件校验成功
-Signature Verification Failure  # 改动过几个字节的文件校验失败
+Signature Verification Failure  # 改动过一个字节的文件校验失败
 4007FA31B0770000:error:030000EA:digital envelope routines:EVP_DigestVerify:provider signature failure:../crypto/evp/m_sigver.c:779:ML-DSA-65 digest_verify:
 ```
 
@@ -1042,7 +1101,7 @@ try {
 
 > 本节涉及的代码：`src/main/java/com/example/cloudhsm/mldsa/ExternalMu.java` 中的 `compute()` 与 `rawPublicKey()` 方法，由 `MlDsaDemo.java` 的 `compute-mu` 子命令调用。
 
-JDK 25 的 SUN Provider 提供名为 `SHAKE256-512` 的 `MessageDigest`，即输出 64 字节的 SHAKE256，不需要引入第三方库，也无需 OpenSSL 库，因此本机不需要升级  OpenSSL 版本。`compute()` 的核心代码如下：
+JDK 25 的 SUN Provider 提供名为 `SHAKE256-512` 的 `MessageDigest`，即输出 64 字节的 SHAKE256，不需要引入第三方库，也无需 OpenSSL 库，因此本机不需要升级 OpenSSL 版本。`compute()` 的核心代码如下：
 
 ```java
 MessageDigest shake = MessageDigest.getInstance("SHAKE256-512", "SUN");
@@ -1185,7 +1244,7 @@ boolean valid = verifier.verify(Files.readAllBytes(signaturePath));
 验签方直接读取完整文件，不需要计算 μ，也不需要知道签名方使用了 `raw` 还是 `external-mu` 模式。分别对小文件、300 MB 原始文件和篡改后的文件验签。执行如下命令：
 
 ```shell
-# 取消之前代码运行环境设置的 CloudHSM User 登陆密码，由此可确认本操作完全脱离 CloudHSM
+# 取消之前代码运行环境设置的 CloudHSM User 登录密码，由此可确认本操作完全脱离 CloudHSM
 unset HSM_USER HSM_PASSWORD
 
 java -jar $JAR offline-verify \
@@ -1219,11 +1278,11 @@ java -jar $JAR offline-verify \
 
 Java 生成的签名同样可以用第四章第 6 节的 OpenSSL 3.5.5 命令来做验签成功。同一个文件的签名，在离线验签场景，OpenSSL 库和 JDK 25 都可以做验签。
 
-## 六、封装 PKCS#7
+## 六、封装 PKCS#7/CMS
 
-### 1、PKCS7和CMS是什么，区别是什么
+### 1、PKCS7与CMS
 
-第四章与第五章生成的是 3309 字节的裸签名值，其中只有签名运算的结果，不包含签名者身份、签名算法、摘要算法和签名时间等信息，验签方必须通过额外的约定获取这些信息。在 OTA 固件分发、代码签名、电子邮件签名等场景中，通常把签名值、签名者证书和签名属性按标准格式封装在同一个文件中，这一格式就是 PKCS#7 及其后续标准 CMS。
+前文使用 ML-DSA 对文件签名，输出只有签名运算的结果，其中不包含签名者身份、签名算法、摘要算法和签名时间等信息，验签方必须通过额外的约定获取这些信息。在 OTA 固件分发、代码签名、电子邮件签名等场景中，通常把签名值、签名者证书和签名属性按标准格式封装在同一个文件中，这一格式就是 PKCS#7 及其后续标准 CMS。本章标题沿用 PKCS#7 这一习惯称呼，正文统一使用 CMS SignedData。
 
 PKCS#7（Public-Key Cryptography Standards #7）是 RSA 实验室制定的公钥密码学标准系列中的第 7 号标准。其 1.5 版本于 1993 年 11 月以 RSA 实验室技术说明的形式发布，1998 年收录为 RFC 2315，该 RFC 属于信息类文档，并非 IETF 标准。此后 IETF 接手维护，并将其命名为 CMS（Cryptographic Message Syntax，密码消息语法）。RFC 2630（1999 年）是第一个 CMS 标准，后续经 RFC 3369、RFC 3852 修订，当前版本是 2009 年发布的 RFC 5652，属于互联网标准 STD 70。
 
@@ -1240,14 +1299,11 @@ CMS 由 PKCS#7 1.5 派生，并尽可能保持向下兼容。二者的主要区�
 
 在签名场景下，当被签名内容为 data 类型（即任意字节串）时，二者的编码结果兼容。CMS 沿用了 PKCS#7 的对象标识符（OID），例如 SignedData 的内容类型 OID 仍为 `1.2.840.113549.1.7.2`，OpenSSL 将其显示为 `pkcs7-signedData`；文件扩展名也沿用 `.p7s`（分离式签名）、`.p7m`（包含内容的签名或加密消息）、`.p7b`（证书集合）。因此，业界经常将 PKCS#7 与 CMS 两个名称混用。
 
-但是对 ML-DSA 而言，需要明确区分这两个名称：
+使用 ML-DSA 的 CMS 封装，要求 OpenSSL 3.5.0 及以上版本。实测 OpenSSL 3.5.5 的 `openssl cms` 命令可以校验 ML-DSA 签名，而基于旧版 PKCS#7 接口的 `openssl smime` 命令不支持 ML-DSA 算法，验签步骤会报告失败。
 
-- RFC 9882 定义的是 ML-DSA 在 CMS 中的使用规则，没有针对 PKCS#7 1.5 的规范；
-- 密码库中的 PKCS#7 与 CMS 往往是两套独立的实现。本文实测，OpenSSL 3.5.5 的 `openssl cms` 命令可以校验 ML-DSA 签名，而基于旧版 PKCS#7 接口的 `openssl smime` 命令对同一文件验签失败，详见本章第 4 节。
+### 2、CMS封装结构解析和算法解析
 
-所以，本章标题沿用 PKCS#7 这一习惯称呼，正文统一使用 CMS SignedData。在选择签名方与设备端的密码库时，须确认其 CMS 实现支持 RFC 9882。下一节介绍 CMS SignedData 的封装结构。
-
-### 2、CMS封装结构是什么、ML-DSA的封装格式是什么
+#### (1) CMS 封装结构
 
 CMS 在最外层使用 ContentInfo 结构标识内容类型，签名场景的内容类型为 SignedData。SignedData 中可以有多个签名者，每个签名者对应一个 SignerInfo。整体结构如下：
 
@@ -1273,18 +1329,20 @@ ContentInfo
             └── unsignedAttrs [1] 非签名属性，可选
 ```
 
-根据 `eContent` 是否存在，CMS 签名分为两种形式：封装式签名把内容放入 `eContent`，签名文件中同时包含内容和签名；分离式签名（Detached Signature）省略 `eContent`，内容与签名文件分开存放。OTA 固件包体积较大，并且设备通常需要直接读取固件文件，因此本文采用分离式签名，生成 `firmware.bin` 与 `firmware.p7s` 两个文件。
+根据 `eContent` 是否存在，CMS 签名的封装分为两种形式：封装式签名把内容放入 `eContent`，签名文件中同时包含内容和签名，但文件体积较大。分离式签名（Detached Signature）省略 `eContent`，内容与签名文件分开存放。在 OTA 场景，由于固件包体积较大，并且设备通常需要直接读取固件文件，因此通常采用分离式签名，生成 `firmware.bin` 与 `firmware.p7s` 两个文件。
 
-RFC 5652 第 5.4 节规定了两种签名计算方式，区别在于 SignerInfo 中是否包含签名属性 `signedAttrs`：
+#### (2) 两种签名方式
 
-- 不包含签名属性时，签名直接覆盖被签名的内容。对于纯 ML-DSA 而言，这意味着整个固件文件都要交给签名算法，大文件必须采用第二章第 4 节的 external μ 方式；
-- 包含签名属性时，签名方先用 `digestAlgorithm` 对内容计算摘要，将摘要写入 message-digest 属性，再对签名属性的完整 DER 编码做签名。DER 编码时使用 `SET OF` 的通用标签 `0x31`，而不是最终报文中隐式标签 `[0]` 对应的 `0xA0`。验签方重新计算内容摘要并与 message-digest 属性比较，再校验签名。
+根据签名计算方式，RFC 5652 第 5.4 节规定了两种签名计算方式，区别在于 SignerInfo 中是否包含签名属性 `signedAttrs`：
 
-RFC 9882 推荐使用签名属性。采用签名属性时，大文件的签名流程如下：
+- 第一种不包含签名属性时，签名直接针对所有被签名的内容。对于纯 ML-DSA 而言，这意味着整个固件文件都要交给签名算法，因此大文件必须采用前文介绍的 external μ 方式，先用 SHAKE-256 计算出 external mu 值，然后再送给 CloudHSM 计算 ML-DSA 签名；
+- 第二种是包含签名属性时，签名方先用 `digestAlgorithm` 对内容计算摘要，将摘要写入 message-digest 属性，再对签名属性的完整 DER 编码做签名。DER 编码时使用 `SET OF` 的通用标签 `0x31`，而不是最终报文中隐式标签 `[0]` 对应的 `0xA0`。验签方重新计算内容摘要并与 message-digest 属性比较，再校验签名。此方式下，不涉及 SHAKE-256 计算 external mu 值。
+
+RFC 9882 推荐使用第二种签名属性。采用签名属性时，大文件的签名流程如下：
 
 ```shell
 firmware.bin（300 MB）
-    │  在应用服务器本地以流式方式计算 SHA-512
+    │  在应用服务器本地以流式方式计算 SHA-512 或 SHAKE-256
     ▼
 签名属性：content-type、signing-time、message-digest（64 字节）、CMSAlgorithmProtection
     │  DER 编码（本文实测为 183 字节）
@@ -1297,7 +1355,7 @@ signature（3309 字节）写入 SignerInfo
 
 RFC 9882 对 ML-DSA 在 CMS 中的封装格式规定如下，表中“本文取值”一列是本章示例采用的配置：
 
-| 字段 | RFC 9882 规定 | 本文取值 |
+| 字段 | RFC 9882 规定 | 本文代码例子的取值 |
 | --- | --- | --- |
 | signatureAlgorithm | 必须为 `id-ml-dsa-44`、`id-ml-dsa-65`、`id-ml-dsa-87` 之一，parameters 字段必须省略 | `id-ml-dsa-65`（`2.16.840.1.101.3.4.3.18`） |
 | 签名模式 | 只使用纯 ML-DSA，不定义 HashML-DSA；上下文字符串为空 | 纯 ML-DSA，空上下文 |
@@ -1305,39 +1363,41 @@ RFC 9882 对 ML-DSA 在 CMS 中的封装格式规定如下，表中“本文取�
 | signedAttrs | 推荐使用，使用时至少包含 content-type 与 message-digest；应当包含 RFC 6211 定义的 CMSAlgorithmProtection 属性，防止算法替换攻击 | content-type、signing-time、message-digest、CMSAlgorithmProtection |
 | 不使用 signedAttrs 时 | 签名覆盖完整内容；digestAlgorithm 仍须填写 SHA-512，验签方忽略该字段 | 不采用 |
 
-关于摘要算法，需要注意以下两点：
+#### (3) 摘要算法强度
 
-- 摘要算法的强度会限制整体签名强度。ML-DSA-65 的碰撞强度参数 λ 为 192 位，要求摘要输出不少于 384 位，因此 RFC 9882 没有为 ML-DSA-65 列出 SHA-256，验签方可以拒绝这类组合。基于 ECDSA P-256 的现有 PKCS#7 代码通常使用 SHA-256，迁移时必须同时修改摘要算法；
-- CMS 层的 SHA-512 与 ML-DSA 内部的 SHAKE256 属于两个层次。前者对固件内容计算摘要并写入签名属性，后者是 ML-DSA 算法对签名属性计算 μ 时使用的哈希函数。
+摘要算法的强度会限制整体签名强度。RFC 9882 规定，使用签名属性时，整体签名强度取 ML-DSA 参数集强度与摘要算法强度中的较低者。ML-DSA-65 的碰撞强度参数 λ 为 192 位，要求摘要算法提供 192 位的抗碰撞与抗第二原像强度，并且输出不少于 384 位，因此 RFC 9882 没有为 ML-DSA-65 列出 SHA-256，验签方可以拒绝使用 SHA-256 的签名。基于 ECDSA P-256 的现有 PKCS#7 代码通常使用 SHA-256，迁移到 ML-DSA-65 时需要同时更换摘要算法。
 
-签名属性只有一二百字节，远小于 HSM 在 raw 模式下 12636 字节的上限，因此直接以 raw 模式交给 HSM 签名即可，不需要计算 external μ。RFC 9882 第 5 节也允许对 DER 编码的签名属性计算 external μ 后再交给 HSM，但在签名属性场景下收益有限。
+RFC 9882 要求所有实现必须支持 SHA-512，并建议支持 SHAKE256，二者都符合 CMS 规范。“必须支持”约束的是实现方的能力，并不要求签名方只能使用 SHA-512。两种算法在 CMS 中都输出 512 位，OID 分别为 `id-sha512`（`2.16.840.1.101.3.4.2.3`）与 `id-shake256`（`2.16.840.1.101.3.4.2.12`），parameters 字段都必须省略。二者的安全强度对比如下：
 
-CMS SignedData 与第四章、第五章的独立签名文件对比如下：
-
-| 对比 | 独立签名文件（第四章、第五章） | CMS SignedData（本章） |
+| 对比 | SHA-512 | SHAKE256（512 位输出） |
 | --- | --- | --- |
-| 签名文件内容 | 签名值 | 签名值、签名证书、签名属性、算法标识 |
-| 签名者与算法信息 | 需要在签名文件之外约定 | 签名文件自描述 |
-| 发送给 HSM 的数据 | 完整文件（raw）或 64 字节的 μ | 183 字节的签名属性 |
-| 签名方对大文件的处理 | 使用公钥与 SHAKE256 计算 μ | 计算 SHA-512 摘要 |
-| 验签方对大文件的处理 | 纯 ML-DSA 验签需处理整个文件，JDK 25 实测需要约 4 到 5 倍文件大小的堆内存 | 流式计算 SHA-512，再对签名属性验签，实测 256 MB 堆内存可以校验 300 MB 文件 |
-| 签名文件大小 | 3309 字节 | 本文实测 9308 字节，其中签名证书 5619 字节 |
+| 内部结构 | Merkle–Damgård 结构 | 海绵结构（Keccak-f[1600]，容量 512 位） |
+| 抗碰撞强度 | 256 位 | 256 位 |
+| 抗原像强度 | 512 位 | 256 位 |
+| 抗第二原像强度 | 约 512 − log₂(消息分组数) 位，300 MB 文件约 491 位 | 256 位 |
+| 标准 | FIPS 180-4 | FIPS 202 |
+
+签名属性场景下，伪造签名最直接的途径是寻找摘要相同的两份内容，因此起决定作用的是抗碰撞强度。两种算法的抗碰撞强度都是 256 位，高于 ML-DSA-65 的 192 位，选用任一算法都不会降低整体签名强度，整体签名强度由 ML-DSA-65 决定。实测 OpenSSL 3.5.5 的 `openssl cms -sign -md shake256` 可以生成 SHAKE256 摘要的 ML-DSA-65 签名，`openssl cms -verify` 与 Bouncy Castle 1.87 均可校验通过。
+
+本文选用 SHA-512，原因是它是所有 ML-DSA CMS 实现都必须支持的算法，验签方的兼容性最好。如果设备端验签库已确认支持 `id-shake256`，可以将 `CmsSigner.java` 中的 `NISTObjectIdentifiers.id_sha512` 替换为 `NISTObjectIdentifiers.id_shake256`，其余代码与 CloudHSM 的调用方式不变。
+
+无论选用哪种摘要算法，发送给 HSM 的都是 DER 编码的签名属性，本文实测为 183 字节，远小于 CloudHSM raw 模式 12636 字节的输入上限，因此可以直接以 raw 模式交给 CloudHSM 签名，不需要计算 external μ。RFC 9882 第 5 节也允许对 DER 编码的签名属性计算 external μ 后再交给 HSM，但在签名属性场景下收益有限，因为固件文件已经在本地完成摘要，不存在输入体积限制的问题。
 
 封装格式明确后，下一节使用 JCE Provider SDK 生成符合 RFC 9882 的 CMS 签名。
 
 ### 3、如何用JCE Provider SDK实现CMS
 
-#### (1) 引入 Bouncy Castle 组装 CMS 结构
+#### (1) 引入 Bouncy Castle 库用于组装 CMS 结构
 
 > 本节涉及的代码：`cms/pom.xml`，以及 `cms/src/main/java/com/example/cloudhsm/mldsa/cms/HsmMlDsaContentSigner.java`。
 
-JCE Provider SDK 5 只提供 `ML-DSA`、`ML-DSA-EXTERNAL-MU` 等签名原语，SDK 的 Jar 包中没有生成 CMS 的类；JDK 也没有公开的 CMS API，`sun.security.pkcs` 包属于 JDK 内部实现，不适合在业务代码中使用。因此本章使用 Bouncy Castle 的 `bcpkix` 库组装 X.509 证书与 CMS 结构，签名运算仍由 CloudHSM 完成。
+JCE Provider SDK 5 只提供 `ML-DSA`、`ML-DSA-EXTERNAL-MU` 等签名原语，SDK 的 Jar 包中没有生成 CMS 的类；JDK 也没有公开的 CMS API，`sun.security.pkcs` 包属于 JDK 内部实现，不适合在业务代码中使用，所以需要引入第三方库来做封装。因此本章使用 Bouncy Castle 的 `bcpkix` 库组装 X.509 证书与 CMS 结构，签名运算仍由 CloudHSM 完成。注意，引入的第三方库需要升级最新版本，避免潜在安全漏洞。
 
-为了不让第五章的程序引入 Bouncy Castle，本章代码放在仓库的 `cms` 子目录中，作为独立的 Maven 项目构建，生成独立的 Jar 包。第五章仓库根目录的 `pom.xml` 与 `target/cloudhsm-ml-dsa.jar` 保持不变。本章代码复用第五章 `CloudHsmMlDsa.java` 中的密钥检索与 HSM 签名方法，`cms/pom.xml` 通过 `build-helper-maven-plugin` 将第五章的源码目录 `../src/main/java` 一并加入编译，不需要复制代码，也不需要先安装第五章的构建产物。项目结构如下：
+本章代码放在仓库的 `cms` 子目录中，构建时候作为独立的 Maven 项目构建，生成独立的 Jar 包。由此第五章介绍 sample code 使用的 `pom.xml` 与 `target/cloudhsm-ml-dsa.jar` 不需要引入 Bouncy Castle。本章代码复用第五章 `CloudHsmMlDsa.java` 中的密钥检索与 HSM 签名方法，`cms/pom.xml` 通过 `build-helper-maven-plugin` 将第五章的源码目录 `../src/main/java` 一并加入编译，不需要复制代码，也不需要先安装第五章的构建产物。项目结构如下：
 
 ```shell
 cloudhsm-pqc-ml-dsa
-├── pom.xml                          # 第五章，不依赖 Bouncy Castle
+├── pom.xml                          # 第五章的 Sample Code，不依赖 Bouncy Castle
 ├── src/main/java/com/example/cloudhsm/mldsa
 │   └── ...                          # 第五章源码，被第六章复用
 └── cms
@@ -1409,17 +1469,15 @@ public byte[] getSignature() {
 }
 ```
 
-签发证书时写入输出流的是 TBSCertificate（证书中待签名的部分），生成 CMS 时写入的是 DER 编码的签名属性，二者都只有几 KB 以内。固件文件的 SHA-512 摘要由 Bouncy Castle 调用 JDK 的 SUN Provider 在本地计算，固件内容不会发送给 HSM。
+下面签发签名证书。
 
-依赖与签名适配完成后，下面签发签名证书。
-
-#### (2) 使用 HSM 内的 ML-DSA 私钥签发签名证书
+#### (2) 使用 CloudHSM 的 ML-DSA 私钥签发签名证书
 
 > 本节涉及的代码：`cms/src/main/java/com/example/cloudhsm/mldsa/cms/CmsSigner.java` 中的 `createSelfSignedCertificate()` 方法，由 `CmsDemo.java` 的 `gen-cert` 子命令调用。
 
 SignerInfo 通过签发者名称加序列号或主题密钥标识符定位签名证书，OpenSSL 的 `openssl cms -verify` 也需要从 X.509 证书中获取公钥，不能直接使用 PEM 格式的裸公钥。因此生成 CMS 之前，需要先为第五章生成的 `java-ml-dsa-65-public` 公钥签发证书。
 
-本节为了简化演示，用 HSM 内的 `java-ml-dsa-65-private` 私钥签发自签名证书，该证书同时作为 CMS 的签名证书和设备端预置的信任锚。证书的主要扩展如下：
+本节为了简化演示，用 CloudHSM 内的 `java-ml-dsa-65-private` 私钥签发自签名证书，该证书同时作为 CMS 的签名证书和设备端预置的信任锚。证书的主要扩展如下：
 
 ```java
 builder.addExtension(Extension.basicConstraints, true, new BasicConstraints(false));
@@ -1431,7 +1489,7 @@ builder.addExtension(Extension.subjectKeyIdentifier, false, extensionUtils.creat
 return builder.build(new HsmMlDsaContentSigner(privateKey, parameterSetOf(spki)));
 ```
 
-证书不是 CA 证书，只允许数字签名，扩展密钥用途为代码签名（codeSigning）。执行如下命令：
+本证书只允许数字签名，扩展密钥用途为代码签名（codeSigning）。执行如下命令：
 
 ```shell
 export CMS_JAR=<仓库目录>/cms/target/cloudhsm-ml-dsa-cms.jar
@@ -1453,8 +1511,6 @@ java -jar $CMS_JAR gen-cert \
 ```
 
 证书长度为 5619 字节，其中 1952 字节的公钥与 3309 字节的签名占了绝大部分。
-
-注意：生产环境不建议使用自签名的签名证书作为设备信任锚。推荐的做法是由离线保管的 ML-DSA 根 CA 签发 OTA 签名证书，设备只预置根 CA 证书，签名证书到期或泄露时可以更换而不必修改设备中的信任锚。根 CA 私钥同样可以生成在 CloudHSM 中，也可以使用支持 ML-DSA 的 AWS Private CA。
 
 签名证书生成后，接下来对固件文件生成 CMS 签名。
 
@@ -1501,7 +1557,7 @@ CMS 签名成功，数据长度: 314572800 字节，CMS 长度: 9308 字节
 
 `firmware.p7s` 为 DER 编码的 CMS 文件，大小与固件文件无关。下面查看其内部结构。
 
-#### (4) 查看 CMS 封装结构
+#### (4) 用 OpenSSL 查看 CMS 封装结构确认封装（不限制 OpenSSL 版本）
 
 ASN.1 结构解析不涉及 ML-DSA 运算，使用 Ubuntu 22.04 自带的 OpenSSL 3.0.2 即可完成。执行如下命令，查看 SignedData 的第一层字段：
 
@@ -1620,9 +1676,11 @@ CMS 签名生成完毕，下一节在设备端校验该签名。
 
 校验流程明确后，下面分别使用 OpenSSL 与 JDK 实现。
 
-#### (2) 使用 OpenSSL 3.5 校验
+#### (2) 离线校验：使用 OpenSSL 3.5 校验
 
-与第四章第 6 节相同，本节在 Ubuntu 26.04 容器中使用其自带的 OpenSSL 3.5.5 模拟设备端，不连接 CloudHSM。执行如下命令，分别校验原始文件与第 150 MB 处改写了一个字节的文件：
+因为开发本机使用 Ubuntu 22.04，其 OpenSSL 版本仅为 3.0，不支持校验 CMS 的 ML-DSA，因此在本机启用一个容器环境，容器镜像为 Ubuntu 26.04，其中自带 OpenSSL 3.5.5。整个环境模拟设备端，不连接 CloudHSM 即可校验。
+
+执行如下命令，分别校验原始文件，同时针对原始文件第 150 MB 位置处改写了一个字节的模拟被篡改的文件做校验：
 
 ```shell
 cp firmware.bin firmware-bad.bin
@@ -1676,15 +1734,15 @@ Verification failure
 40B78A9EAE760000:error:10800069:PKCS7 routines:PKCS7_verify:signature failure:../crypto/pkcs7/pk7_smime.c:344:
 ```
 
-OpenSSL 3.5.5 的 PKCS#7 接口不支持 ML-DSA 验签，这就是本章第 1 节强调区分 PKCS#7 与 CMS 的原因。设备端基于 OpenSSL 开发时，应调用 `CMS_verify()` 等 CMS 接口，而不是 `PKCS7_verify()`。Ubuntu 22.04 与 24.04 自带的 OpenSSL 3.0 不支持 ML-DSA，无法完成本节的校验，处理方法见第三章第 2 节。
+以上结果可以看出，即便升级到了 OpenSSL 3.5.5 版本，其 PKCS#7 接口不支持 ML-DSA 验签，所以不能使用 `openssl smime` 命令。设备端基于 OpenSSL 开发时，应调用 `CMS_verify()` 等 CMS 接口，而不是 `PKCS7_verify()`。
 
 OpenSSL 的校验完成，下面使用 Java 实现相同的校验。
 
-#### (3) 使用 JDK 25 校验
+#### (3) 离线校验：使用 JDK 25 校验
 
 > 本节涉及的代码：`cms/src/main/java/com/example/cloudhsm/mldsa/cms/CmsVerifier.java` 中的 `verify()` 方法，由 `CmsDemo.java` 的 `cms-verify` 子命令调用。
 
-`CmsVerifier` 不加载 CloudHSM JCE Provider。Bouncy Castle 只负责解析 CMS 结构，SHA-512 摘要与 ML-DSA 验签都使用 JDK 25 内置的 SUN Provider。代码按照本节第 (1) 步的流程依次校验，核心部分如下：
+JDK 24 起内置 ML-DSA（JEP 497），本文使用 JDK 25，其 `CmsVerifier` 不加载 CloudHSM JCE Provider，也无需连接到 CloudHSM 加密机即可完成离线校验。Bouncy Castle 只负责解析 CMS 结构，SHA-512 摘要与 ML-DSA 验签都使用 JDK 25 内置的 SUN Provider。代码按照本节第 (1) 步的流程依次校验，核心部分如下：
 
 ```java
 // 分离式签名：原始文件由验签方单独提供，并以流式方式参与摘要计算
@@ -1737,9 +1795,200 @@ java -Xmx256m -jar $CMS_JAR cms-verify \
 验签结果: 签名无效
 ```
 
-上述命令把 JVM 堆内存限制为 256 MB，仍然可以校验 300 MB 的固件文件。第五章第 7 节直接对 300 MB 文件做纯 ML-DSA 验签时，JDK 25 需要约 1536 MB 堆内存；而在 CMS 中，固件文件只参与流式的 SHA-512 计算，ML-DSA 验签的对象只有 183 字节的签名属性。对于内存受限的终端设备，这是使用带签名属性的 CMS 封装的主要收益之一。
+上述命令把 JVM 堆内存限制为 256 MB，仍然可以校验 300 MB 的固件文件。在本文第五章第 7 节直接对 300 MB 文件做纯 ML-DSA 验签时，JDK 25 需要约 1536 MB 堆内存；而在 CMS 中，固件文件只参与流式的 SHA-512 计算，ML-DSA 验签的对象只有 183 字节的签名属性。对于内存受限的终端设备，这是使用带签名属性的 CMS 封装的主要收益之一。
 
-至此，本章完成了使用 CloudHSM 中的 ML-DSA 私钥生成 RFC 9882 格式的 CMS 签名，并分别使用 OpenSSL 3.5 与 JDK 25 在不连接 CloudHSM 的环境中完成校验。
+### 5、生产环境 CMS 签名改进建议——使用根 CA 与独立 OTA 签名证书
+
+#### (1) 设置独立的证书体系 - 根 CA 与 OTA 签名证书
+
+本章第 3 节的 Java 示例使用自签名 OTA 签名证书作为设备信任锚，适合展示 CMS 签名和验签流程，但不适合直接用于生产环境。该结构把长期信任锚与日常签名密钥合并成同一套密钥：OTA 证书到期、需要计划性轮换或发生泄露时，设备都需要更新信任锚，而下发新信任锚的软件包本身又依赖旧私钥签名。
+
+生产环境建议采用两级证书结构，将长期信任锚与日常 OTA 签名密钥分离：
+
+```shell
+设备安全预置的根 CA 证书
+    │  使用 CloudHSM 中的 ML-DSA-87 根 CA 私钥签发
+    ▼
+OTA 代码签名证书（CA=false，公钥为 ML-DSA-65）
+    │  使用 CloudHSM 中的 ML-DSA-65 OTA 私钥签署 CMS
+    ▼
+firmware.p7s（携带 OTA 代码签名证书）
+```
+
+根 CA 证书与 OTA 代码签名证书承担不同职责，建议设置以下 X.509 扩展：
+
+| 对比 | 根 CA 证书 | OTA 代码签名证书 |
+| --- | --- | --- |
+| 对应私钥 | ML-DSA-87 根 CA 私钥 | ML-DSA-65 OTA 私钥 |
+| `BasicConstraints` | `critical, CA=true`，不设置中间 CA 时可限制 `pathLenConstraint=0` | `critical, CA=false` |
+| `KeyUsage` | `critical, keyCertSign`；使用证书吊销列表时增加 `cRLSign` | `critical, digitalSignature` |
+| `ExtendedKeyUsage` | 通常不设置 | `codeSigning` |
+| `SubjectKeyIdentifier` | 根 CA 公钥标识符 | OTA 公钥标识符 |
+| `AuthorityKeyIdentifier` | 指向自身的 `SubjectKeyIdentifier` | 指向根 CA 的 `SubjectKeyIdentifier` |
+| 签名者 | 根 CA 私钥自签名 | 根 CA 私钥签名 |
+| 设备中的位置 | 预置在受保护的信任存储中 | 不固定预置，由 CMS 携带 |
+
+`CA=true`、`CA=false`、`digitalSignature` 和 `codeSigning` 都是 X.509 证书扩展，不是 CloudHSM 密钥属性。CloudHSM JCE Provider SDK 5 或 CloudHSM CLI 只负责保存密钥并执行 ML-DSA 签名；证书扩展由 Java 和 Bouncy Castle 等应用程序在构造 `TBSCertificate` 时设置。CA 私钥签名的对象也不是单独的公钥，而是包含主体公钥、签发者、主体、序列号、有效期和证书扩展的完整 `TBSCertificate` DER 编码。
+
+根 CA 使用 ML-DSA-87、OTA 签名密钥使用 ML-DSA-65 时，设备端密码库必须同时支持两个参数集：ML-DSA-87 用于验证 OTA 代码签名证书，ML-DSA-65 用于验证固件 CMS 签名。
+
+#### (2) 业务流程
+
+其核心流程如下：
+
+- 1、先创建根 CA 密钥对，使用安全强度最高的 ML-DSA-87 参数集（获得私钥和公钥），根 CA 私钥在 CloudHSM 中设置 `sign=true`、`extractable=false`，并启用使用类和管理类仲裁；
+- 2、基于根 CA 密钥对创建自签名的根 CA 证书（获得根 CA 证书），在 X.509 证书中设置 `CA=true` 和 `keyCertSign`；
+- 3、将根 CA 证书以硬件内置的方式植入终端设备的只读区域或其他受保护的信任存储中；
+
+由此根 CA 证书就绪。接下来继续准备 OTA 代码签名证书：
+
+- 4、创建专用于 OTA 升级的密钥对，使用安全强度适中的 ML-DSA-65 参数集（获得私钥和公钥）；
+- 5、使用根 CA 私钥，为 OTA 专用公钥签发 OTA 代码签名证书（获得 OTA 代码签名证书），在 X.509 证书中设置 `CA=false`、`digitalSignature` 和 `codeSigning`；
+
+由此 OTA 代码签名证书就绪。下面签发软件包：
+
+- 6、日常发版时，使用 OTA 专用密钥对的私钥，对要发布的软件包（固件）生成 ML-DSA-65 算法的 CMS 签名；
+- 7、组装 `.p7s` 签名文件，组装时携带 OTA 代码签名证书；
+
+如果只需要续期 OTA 代码签名证书，流程是：
+
+- 8、在 OTA 私钥仍然安全的前提下，使用根 CA 私钥为原 OTA 公钥重新签发新版 OTA 代码签名证书，并将新版证书放入最终固件的 `.p7s` 结构中。
+
+如果需要轮换 OTA 密钥，或者原 OTA 私钥已经泄露，流程是：
+
+- 9、创建新的 OTA 专用 ML-DSA-65 密钥对，使用根 CA 私钥为新公钥签发新的 OTA 代码签名证书，并将新证书放入最终固件的 `.p7s` 结构中；同时通过设备端的失效机制拒绝旧证书或旧密钥签署的后续固件。
+
+#### (3) 设备预置根证书时的 CMS 校验流程
+
+采用上述两级结构时，`firmware.p7s` 只需要携带 OTA 代码签名证书，根 CA 证书是提前内置到设备中的。CMS 中的所有证书都属于不可信输入，设备都需要校验。
+
+设备收到 `firmware.bin` 与 `firmware.p7s` 后，建议按以下顺序校验：
+
+```shell
+从 firmware.p7s 中取得 OTA 代码签名证书
+    │
+    ▼
+以设备预置的根 CA 证书为信任锚校验证书签名和证书链
+    │
+    ▼
+检查 OTA 证书的有效期、CA=false、digitalSignature 和 codeSigning
+    │
+    ▼
+检查证书公钥为允许的 ML-DSA 参数集，CMS 签名算法与证书公钥一致
+    │
+    ▼
+流式计算 firmware.bin 的 SHA-512，与 signedAttrs 中的 message-digest 比较
+    │
+    ▼
+使用 OTA 证书中的 ML-DSA-65 公钥校验 signedAttrs 的签名
+    │
+    ▼
+检查固件版本、最低安全版本和防回滚计数器后再安装
+```
+
+#### (4) OTA 证书续期、密钥轮换与泄露处置
+
+证书续期与密钥轮换是两个不同的操作：
+
+| 场景 | 处理方式 |
+| --- | --- |
+| 证书即将到期，OTA 私钥仍然安全 | 可以继续使用原密钥对，由根 CA 为原公钥重新签发新版 OTA 代码签名证书 |
+| 计划性轮换 OTA 密钥 | 在 CloudHSM 中生成新的 ML-DSA-65 密钥对，由根 CA 为新公钥签发新证书 |
+| OTA 私钥疑似或确认泄露 | 立即生成新密钥对和新证书，并通过受信任机制使设备拒绝旧证书或旧密钥签署的后续固件 |
+| 根 CA 私钥泄露 | 现有信任体系失效，需要更新设备信任锚；应预先设计双信任锚槽位或受旧根授权的根证书更新机制 |
+
+引入根 CA 后，轮换 OTA 密钥不再要求更换设备内置的根 CA 证书，但根 CA 不会自动使旧 OTA 证书失效。只要旧证书仍在有效期内，设备仍可能接受泄露的旧私钥生成的签名。因此，生产环境还需要选择并实现至少一种失效机制，例如：
+
+- 由根 CA 签名的证书吊销列表，并为离线设备设计可信的吊销列表更新机制；
+- 保存在设备受保护存储中的 OTA 签名证书序列号拒绝列表；
+- 单调递增的签名密钥代次，设备拒绝低于当前代次的签名者；
+- 与最低固件安全版本结合的签名者允许列表，并防止攻击者回滚到仍信任旧证书的固件版本。
+
+仅依赖证书有效期不能完整处理私钥泄露，尤其是设备没有可靠时钟时。设备还需要安全时钟、单调计数器或由根 CA 签名的可信时间和版本元数据，避免因时间不可信而跳过有效期检查。
+
+#### (5) 在 CloudHSM 上对根 CA 私钥实施仲裁保护
+
+根 CA 公钥和根 CA 证书需要分发到设备，不要求保密；需要额外保护的是根 CA 私钥。攻击者一旦控制根 CA 私钥，就可以签发任意 OTA 代码签名证书。根 CA 私钥使用频率很低，适合使用 CloudHSM Client SDK 5 的仲裁认证（quorum authentication，即 M of N 审批）限制调用。
+
+CloudHSM 的密钥仲裁值在密钥生成、导入或解封装时设置，分为两类：
+
+- 使用类仲裁值控制 `key sign` 等签名操作；
+- 管理类仲裁值控制 `key share`、`key unshare`、`key set-attribute`、`key wrap` 和 `key unwrap`。
+
+仲裁值不能超过与私钥关联的用户数，即密钥属主与共享用户总数，最大值为 8。下面假设已经创建属主 CU `root-ca-owner` 与两个审批人 CU `root-ca-approver1`、`root-ca-approver2`。以属主 CU 登录 CloudHSM CLI 后，执行如下命令生成根 CA 密钥对：
+
+```shell
+key generate-asymmetric-pair ml-dsa \
+    --mldsa-algorithm ML-DSA-87 \
+    --public-label root-ca-public \
+    --private-label root-ca-private \
+    --public-attributes verify=true \
+    --private-attributes sign=true extractable=false \
+    --share-crypto-users root-ca-approver1 root-ca-approver2 \
+    --use-private-key-quorum-value 2 \
+    --manage-private-key-quorum-value 2
+```
+
+各参数的含义如下：
+
+- `--mldsa-algorithm ML-DSA-87`：根 CA 使用寿命较长，选择安全强度最高的 ML-DSA 参数集；
+- `--share-crypto-users`：把根 CA 私钥共享给两名审批人，使属主和共享用户总数达到 3；
+- `--use-private-key-quorum-value 2`：每次使用根 CA 私钥签名需要 2 个批准。官方示例中申请令牌的属主本人的批准也计入，因此属主之外至少还需 1 名审批人；如果要求属主之外两人批准，应设为 3；
+- `--manage-private-key-quorum-value 2`：修改共享关系、密钥属性以及执行封装和解封装等管理操作需要 2 个批准，计数方式同上。
+
+每个拟担任审批人的 CU 都需要在 HSM 外生成并妥善保管仲裁私钥，再把对应公钥注册到 CloudHSM。`user change-quorum token-sign register` 不是无参数命令，注册时需要同时提供公钥和已经签署的注册令牌：
+
+```shell
+user change-quorum token-sign register \
+    --public-key <approver-public-key.pem> \
+    --signed-token <signed-registration-token.json>
+```
+
+签发根 CA 证书或 OTA 代码签名证书时，属主 CU 先为根 CA 私钥生成 `key-usage` 仲裁令牌。生产环境建议使用唯一的 `key-reference`，避免重复标签选中错误密钥：
+
+```shell
+export ROOT_CA_KEY_REFERENCE=<root-ca-private-key-reference>
+
+quorum token-sign generate \
+    --service key-usage \
+    --token /tmp/root-ca-token.json \
+    --filter key-reference=${ROOT_CA_KEY_REFERENCE}
+```
+
+属主把未签名令牌交给审批人。审批人在 HSM 外使用各自的仲裁私钥签署令牌中的待签名数据，并将审批人用户名和 Base64 签名按 CloudHSM 令牌格式写入审批文件。达到仲裁值后，属主在同一个 CloudHSM CLI 登录会话中提交审批文件并签署 `TBSCertificate`：
+
+```shell
+crypto sign ml-dsa \
+    --key-filter key-reference=${ROOT_CA_KEY_REFERENCE} \
+    --data-type raw \
+    --hash-function shake256 \
+    --data-path tbs.der \
+    --approval /tmp/root-ca-token-signed.json \
+    | jq -r '.data.signature' | base64 -d > certificate.sig
+```
+
+该命令只输出 ML-DSA 签名值，不会自动生成 X.509 证书。应用程序还需要把原始 `TBSCertificate`、不带 parameters 字段的 ML-DSA 签名算法标识符和 `certificate.sig` 组装为完整证书。根 CA 证书和 OTA 代码签名证书都遵循这一过程，区别在于 `TBSCertificate` 的字段与扩展不同。
+
+仲裁令牌与当前 CloudHSM CLI 登录会话、`key-usage` 服务和指定根 CA 私钥绑定，并且成功执行一次操作后失效。但是，生成令牌时没有传入 `tbs.der`，因此仲裁审批不等于审批人已经审核了具体证书内容。组织流程还应要求审批人在签署仲裁令牌前核对以下信息：
+
+- `tbs.der` 的 SHA-256 或 SHA-512 摘要；
+- 证书主题、签发者、序列号和有效期；
+- 主体公钥指纹与 ML-DSA 参数集；
+- `BasicConstraints`、`KeyUsage` 和 `ExtendedKeyUsage`；
+- 变更工单、签发原因和证书使用范围。
+
+#### (6) 仲裁不能覆盖的风险与当前示例范围
+
+CloudHSM 仲裁认证不能覆盖所有根 CA 风险，还需要配合以下措施：
+
+- `key delete` 不属于密钥管理仲裁保护范围，并且只有密钥属主可以删除密钥。`root-ca-owner` 的凭证应单独保管、平时不登录；根 CA 上线后应确认集群备份已经包含该密钥，并定期演练从备份恢复集群后的证书签发；
+- CloudHSM admin 可以在不提供原密码的情况下修改其他用户密码。仅妥善保管单个 admin 密码不足以满足 M of N 管理目标，应创建多个独立 admin，并对 `user` 服务启用管理员仲裁，使 `user create`、`user delete`、`user change-password` 和 `user change-mfa` 等操作也需要多人批准；
+- CloudHSM 仲裁令牌只能在 CloudHSM CLI 中使用，不能传递给 JCE Provider 应用程序。因此，根 CA 证书自签名和 OTA 代码签名证书签发需要通过 CloudHSM CLI 完成，日常固件 CMS 签名仍使用 JCE Provider SDK 5 与 OTA 私钥；
+- 根 CA 私钥应只用于签发根 CA 自签名证书、OTA 代码签名证书和必要的吊销数据，不能用于日常固件 CMS 签名。
+
+综上所述，本节介绍了生产环境证书体系设计，将本节方案投入生产前，需要补充根 CA 证书生成、OTA 代码签名证书签发、CLI 签名值回填、证书链验证、证书用途约束及旧签名密钥失效机制。
+
+至此，本章完成了使用 CloudHSM 中的 ML-DSA 私钥生成 RFC 9882 格式的 CMS 签名，分别使用 OpenSSL 3.5 与 JDK 25 在不连接 CloudHSM 的环境中完成校验，并说明了生产环境中分离根 CA 与 OTA 签名密钥、使用仲裁保护根 CA 私钥以及轮换 OTA 签名密钥的方法。
 
 ## 七、参考文档
 
@@ -1754,6 +2003,26 @@ NIST FIPS 203，Module-Lattice-Based Key-Encapsulation Mechanism Standard（ML-K
 NIST FIPS 202，SHA-3 Standard: Permutation-Based Hash and Extendable-Output Functions（SHAKE256 定义）
 
 [https://nvlpubs.nist.gov/nistpubs/FIPS/NIST.FIPS.202.pdf](https://nvlpubs.nist.gov/nistpubs/FIPS/NIST.FIPS.202.pdf)
+
+NIST IR 8547，Transition to Post-Quantum Cryptography Standards（RSA、ECDSA 等算法的弃用与禁用时间表）
+
+[https://nvlpubs.nist.gov/nistpubs/ir/2026/NIST.IR.8547.pdf](https://nvlpubs.nist.gov/nistpubs/ir/2026/NIST.IR.8547.pdf)
+
+欧盟委员会与 NIS Cooperation Group，A Coordinated Implementation Roadmap for the Transition to Post-Quantum Cryptography（欧盟成员国和关键基础设施迁移时间表）
+
+[https://digital-strategy.ec.europa.eu/en/library/coordinated-implementation-roadmap-transition-post-quantum-cryptography](https://digital-strategy.ec.europa.eu/en/library/coordinated-implementation-roadmap-transition-post-quantum-cryptography)
+
+英国国家网络安全中心，Timelines for migration to post-quantum cryptography（英国 PQC 迁移阶段与 2035 年目标）
+
+[https://www.ncsc.gov.uk/guidance/pqc-migration-timelines](https://www.ncsc.gov.uk/guidance/pqc-migration-timelines)
+
+加拿大政府，Migrating the Government of Canada to Post-Quantum Cryptography: Security Policy Implementation Notice（联邦政府系统的强制里程碑、采购与报告要求）
+
+[https://www.canada.ca/en/government/system/digital-government/policies-standards/spin/migrating-government-canada-post-quantum-cryptography.html](https://www.canada.ca/en/government/system/digital-government/policies-standards/spin/migrating-government-canada-post-quantum-cryptography.html)
+
+澳大利亚信号局，Planning for post-quantum cryptography（ISM 配套迁移时间表）
+
+[https://www.cyber.gov.au/business-government/secure-design/planning-post-quantum-cryptography](https://www.cyber.gov.au/business-government/secure-design/planning-post-quantum-cryptography)
 
 RFC 9881，ML-DSA 在 X.509 公钥基础设施中的算法标识符（SubjectPublicKeyInfo 结构与禁用 HashML-DSA 的规定）
 
@@ -1775,6 +2044,14 @@ RFC 6211，CMS 算法标识符保护属性（CMSAlgorithmProtection）
 
 [https://www.rfc-editor.org/rfc/rfc6211](https://www.rfc-editor.org/rfc/rfc6211)
 
+RFC 8702，在 CMS 中使用 SHAKE 单向哈希函数（`id-shake256` 摘要算法标识符）
+
+[https://www.rfc-editor.org/rfc/rfc8702](https://www.rfc-editor.org/rfc/rfc8702)
+
+NIST SP 800-107 Rev.1，Recommendation for Applications Using Approved Hash Algorithms（SHA-2 系列的安全强度）
+
+[https://csrc.nist.gov/pubs/sp/800/107/r1/final](https://csrc.nist.gov/pubs/sp/800/107/r1/final)
+
 AWS CloudHSM 官方文档：Client SDK 5 与 HSM 机型的兼容性
 
 [https://docs.aws.amazon.com/cloudhsm/latest/userguide/sdk5-hsm-types.html](https://docs.aws.amazon.com/cloudhsm/latest/userguide/sdk5-hsm-types.html)
@@ -1790,6 +2067,14 @@ AWS CloudHSM 官方文档：使用 CloudHSM CLI 以 ML-DSA 机制生成签名（
 AWS CloudHSM 官方文档：使用 CloudHSM CLI 校验 ML-DSA 签名
 
 [https://docs.aws.amazon.com/cloudhsm/latest/userguide/cloudhsm_cli-crypto-verify-mldsa.html](https://docs.aws.amazon.com/cloudhsm/latest/userguide/cloudhsm_cli-crypto-verify-mldsa.html)
+
+AWS CloudHSM 官方文档：CloudHSM CLI 的 quorum 命令类别（各服务受仲裁保护的操作）
+
+[https://docs.aws.amazon.com/cloudhsm/latest/userguide/cloudhsm_cli-qm.html](https://docs.aws.amazon.com/cloudhsm/latest/userguide/cloudhsm_cli-qm.html)
+
+AWS CloudHSM 官方文档：使用 CloudHSM CLI 为 CU 设置密钥仲裁认证
+
+[https://docs.aws.amazon.com/cloudhsm/latest/userguide/key-quorum-auth-chsm-cli-first-time.html](https://docs.aws.amazon.com/cloudhsm/latest/userguide/key-quorum-auth-chsm-cli-first-time.html)
 
 AWS CloudHSM 官方文档：使用 CloudHSM CLI 导出非对称密钥（key generate-file）
 
