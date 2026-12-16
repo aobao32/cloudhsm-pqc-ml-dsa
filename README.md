@@ -4,11 +4,11 @@
 
 ### 1、迁移到 PQC 算法的重要性
 
-当前广泛使用的公钥密码算法，包括 RSA、ECDH、ECDSA 和 EdDSA，其安全性建立在整数分解或离散对数问题之上。规模足够大且能够用于密码分析的量子计算机（Cryptographically Relevant Quantum Computer，CRQC）可以利用 Shor 算法攻破这些算法，使其无法继续保障数据机密性和数字签名真实性。
+当前广泛使用的公钥密码算法，包括 RSA、ECDH、ECDSA 和 EdDSA，其安全性建立在整数分解或离散对数问题之上。规模足够大且能够用于密码分析的量子计算机（Cryptographically Relevant Quantum Computer，以下简称 CRQC）可以利用 Shor 算法攻破这些算法，使其无法继续保障数据机密性和数字签名真实性。
 
 传统数字签名算法失效后，攻击者可能伪造软件、OTA 固件升级包、代码签名文件和设备证书。根 CA、固件验签根等长期信任根一旦部署到大量设备，更换过程通常涉及新密钥预置、双签名过渡、旧密钥撤销和存量设备升级，对整个业务影响较大。虽然目前没有公开证据表明 CRQC 已经出现，但信任根的迁移周期可能长达数年，因此迁移工作必须提前启动。
 
-后量子密码（Post-Quantum Cryptography，PQC），也称抗量子密码（Quantum-Resistant Cryptography），是指设计用于同时抵御经典计算机和量子计算机攻击的密码算法。PQC 不依赖量子硬件，仍然可以在普通计算机上运行，但采用了目前已知量子算法无法高效求解的数学问题，例如格问题和基于哈希函数的构造。
+后量子密码（Post-Quantum Cryptography，以下简称 PQC），也称抗量子密码（Quantum-Resistant Cryptography，简称 QRC），是指设计上可同时抵御经典计算机和量子计算机攻击的密码算法。PQC 的使用 不依赖量子计算机，它可以在普通计算机上运行，但采用了目前已知的量子算法也无法高效求解的数学问题，例如格问题和基于哈希函数的构造。
 
 PQC 迁移的目标，是在 CRQC 出现之前替换不具备抗量子能力的传统公钥算法。这些算法目前尚未被经典计算机实际破解，但未来可能无法继续提供安全保障。增加 RSA 密钥长度或改用更高强度的椭圆曲线只能增强经典安全性，不能解决量子计算带来的风险。
 
@@ -1990,7 +1990,25 @@ CloudHSM 仲裁认证不能覆盖所有根 CA 风险，还需要配合以下措�
 
 至此，本章完成了使用 CloudHSM 中的 ML-DSA 私钥生成 RFC 9882 格式的 CMS 签名，分别使用 OpenSSL 3.5 与 JDK 25 在不连接 CloudHSM 的环境中完成校验，并说明了生产环境中分离根 CA 与 OTA 签名密钥、使用仲裁保护根 CA 私钥以及轮换 OTA 签名密钥的方法。
 
-## 七、参考文档
+## 七、整体环境升级 PQC 时候关于 AWS 基础服务的升级建议
+
+### 1、调用 AWS API 的服务的升级建议
+
+在 AWS 环境上，除了 CloudHSM 使用的算法要升级到 PQC，基础环境也需要同步升级。这包括：所有调用 AWS API 的程序嵌入的 AWS SDK（如读写 S3 的程序），用户流量入口的 CloudFront CDN 服务和 ELB 负载均衡（含七层负载均衡 ALB 和四层负载均衡 NLB）。
+
+在整个应用系统体系中，多个应用组件可能分别调用了 AWS S3、AWS 消息服务 MQ、非关系型/键值数据库 DynamoDB 等。这些服务都是 Restful 形式的接口，他们使用的 HTTPS 断点的算法都需要升级。由于 AWS 一侧已经完成了这些服务的升级，因此需要在客户端程序中，更新嵌入的 AWS SDK 到当前最新版，并重新构建编译软件代码。由此，应用程序将会使用 TLS 1.3 和 PQC 算法与 AWS API 建立联系。
+
+此外，与本文讨论的 JDK 版本选择问题类似，如果您使用的开发语言框架的网络层是依赖 OpenSSL 的，您还需要升级 OpenSSL  到 3.5 或更高版本。如果您用到的开发框架是自身有网络库不依赖 OpenSSL，那么直接升级到最新版开发框架即可。
+
+### 2、AWS 托管服务升级建议
+
+针对七层负载均衡 ALB，为了保持对老客户端 TLS 1.2 的向下兼容，推荐使用 `ELBSecurityPolicy-TLS13-1-2-Res-PQ-2025-09` TLS 安全策略。该策略同时支持 TLS 1.3 和 TLS 1.2，并提供混合后量子密钥交换。客户端同时支持 TLS 1.3 与 ML-KEM 时，可以协商 `X25519MLKEM768`、`SecP256r1MLKEM768` 或 `SecP384r1MLKEM1024` 混合密钥交换组；支持 TLS 1.3 但不支持 ML-KEM 的客户端会使用经典密钥交换；仅支持 TLS 1.2 的旧客户端仍可连接，但该连接不具备后量子密钥交换能力。如果业务要求使用 FIPS 安全策略，应选择 `ELBSecurityPolicy-TLS13-1-2-Res-FIPS-PQ-2025-09`。
+
+针对四层负载均衡 NLB，推荐使用相同的 `ELBSecurityPolicy-TLS13-1-2-Res-PQ-2025-09` TLS 安全策略；需要 FIPS 安全策略时，选择 `ELBSecurityPolicy-TLS13-1-2-Res-FIPS-PQ-2025-09`。这些策略仅适用于配置了 TLS 监听器、由 NLB 终止 TLS 连接的场景。如果 NLB 使用 TCP 监听器透传加密流量，TLS 与 PQC 算法由后端应用负责配置，NLB 本身不参与协商。
+
+针对 CloudFront CDN 服务，为支持 TLS 1.3 且向下兼顾 TLS 1.2 客户端，推荐使用 `TLSv1.2_2025` 安全策略；如果能够确认所有客户端均支持 TLS 1.3，可以选择更严格的 `TLSv1.3_2025`。CloudFront 的查看器到边缘节点连接默认支持 TLS 1.3，并在客户端支持时使用混合后量子密钥交换；安全策略主要决定允许回落到的最低 TLS 版本和密码套件。需要注意，本策略只针对绑定了自有域名 CNAME 的发布点菜有效，此时自定义 SSL/TLS 证书时才能选择上述安全策略，如果一个 CDN 发布点没有绑定任何域名，而是使用 AWS 默认的 `*.cloudfront.net` 证书时，CloudFront 会把安全策略固定为 `TLSv1`。
+
+## 八、参考文档
 
 NIST FIPS 204，Module-Lattice-Based Digital Signature Standard（ML-DSA 标准，含 external μ 的计算定义）
 
