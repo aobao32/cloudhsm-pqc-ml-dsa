@@ -111,15 +111,15 @@ ML-DSA 的私钥长度为 FIPS 204 规定的完整编码格式，也是 CloudHSM
 
 #### (1) 对大文件做 SHA 摘要的方式不满足 ML-DSA 标准
 
-对小文件做签名时候，可以直接把整个文件用 `raw` 模式通过网络传给 CloudHSM，但此时单次签名的数据长度存在上限。本文实测 ML-DSA-65 密钥在 `raw` 模式下最多可以签名 12636 字节的数据，数据达到 12637 字节时，CLI 返回 `An error occurred while signing`，CLI 日志 `/opt/cloudhsm/run/cloudhsm-cli.log` 中记录的固件错误如下：
+对小文件做签名时，可以直接把整个文件用 `raw` 模式通过网络传给 CloudHSM，但此时单次签名的数据长度存在上限。本文实测 ML-DSA-65 密钥在 `raw` 模式下最多可以签名 12636 字节的数据，数据达到 12637 字节时，CLI 返回 `An error occurred while signing`，CLI 日志 `/opt/cloudhsm/run/cloudhsm-cli.log` 中记录的固件错误如下：
 
 ```shell
 ML-DSA Sign operation received firmware error: Input data or parameter is not valid for this operation. Internal error code: 0x00000081
 ```
 
-该文件大小上限未在官方文档中公布，可能随参数集、SDK 与固件版本变化。因此，对于大文件签名，例如固件升级包这类几十 MB 到几百 MB 的文件，应先对被签名文件做处理，然后再送给 CloudHSM的模式。
+该文件大小上限未在官方文档中公布，可能随参数集、SDK 与固件版本变化。因此，对于大文件签名，例如固件升级包这类几十 MB 到几百 MB 的文件，应先对被签名文件做处理，再按合适的方式交给 CloudHSM 处理。
 
-过去用的比较多的是在应用层先计算 SHA-256 摘要的做法，再以 `raw` 模式将整个摘要送进 CloudHSM 做签名，这样得到的签名事实上是对 SHA-256 摘要的签名。验签方在校验时候，必须按照预先约定的相同的摘要算法计算摘要。这种方式与标准 ML-DSA 验签流程不兼容，因此不推荐使用。
+过去用得比较多的是在应用层先计算 SHA-256 摘要的做法，再以 `raw` 模式将整个摘要送进 CloudHSM 做签名，这样得到的签名事实上是对 SHA-256 摘要的签名。验签方在校验时，必须按照预先约定的相同的摘要算法计算摘要。这种方式与标准 ML-DSA 验签流程不兼容，因此不推荐使用。
 
 #### (2) FIPS 204 中定义的两种对大文件签名的方法
 
@@ -127,7 +127,7 @@ FIPS 204 中定义了两种方式，一种是外部 μ（External μ），另一
 
 SHAKE256 是 NIST 在 FIPS 202 标准（2015 年）中定义的一种可扩展输出函数（XOF，全称 Extendable-Output Function），属于 SHA-3 家族，底层采用 Keccak 海绵结构（Sponge Construction）。SHAKE256 的输出长度由调用方指定，可以是 32 字节、64 字节，也可以是任意更长的字节流。输出 64 字节就是 512 位（64 × 8 = 512），因此 FIPS 204 规定的 64 字节输出已经满足强度要求。
 
-预哈希变体 HashML-DSA 可使用不同的域分隔符，但 CloudHSM 目前不支持，此外 RFC 9881 标准也禁止在 X.509 证书中使用 HashML-DSA。因此，目前在 CloudHSM 上完成 ML-DSA 签名时候，必须选择 external mu 算法，并严格遵循 CloudHSM 的计算要求。 
+预哈希变体 HashML-DSA 可使用不同的域分隔符，但 CloudHSM 目前不支持，此外 RFC 9881 标准也禁止在 X.509 证书中使用 HashML-DSA。因此，目前在 CloudHSM 上完成 ML-DSA 签名时，必须选择 external mu 算法，并严格遵循 CloudHSM 的计算要求。
 
 汇总处理文件做法如下：
 
@@ -185,7 +185,7 @@ base64 -w0 firmware.mu; echo
 
 为构建应用系统，环境需求如下：
 
-- 使用最新 JDK 25.0.5 以上版本，其网络库内置了 TLS 1.3 和 PQC 算法支持，在连接 AWS 服务 API 时候会自动启用 PQC 算法；具体发行版可以是 OpenJDK，也可以是 Amazon 的 JDK 发行版 Corretto；
+- 使用最新 JDK 25.0.5 以上版本，其网络库内置了 TLS 1.3 和 PQC 算法支持，在连接 AWS 服务 API 时会自动启用 PQC 算法；具体发行版可以是 OpenJDK，也可以是 Amazon 的 JDK 发行版 Corretto；
 - 使用 CloudHSM CLI 5.18.1 版本或更高；
 - 使用 CloudHSM JCE Provider SDK 5.18.1 版本或更高，并采用静态打包，将 SDK 打包到 Jar 中；
 - 最新版 Maven 构建。
@@ -223,7 +223,7 @@ ldd /opt/cloudhsm/bin/cloudhsm-cli
 所以，关于 OpenSSL 版本的结论是：
 
 - 系统自带 OpenSSL 的版本不影响使用 CloudHSM 生成密钥、使用 CloudHSM 做签名；
-- 如果希望不调用 CloudHSM ，而是在加密机之外的应用代码中用 OpenSSL 库解析 ML-DSA 公钥、用 OpenSSL 库 + 公钥进行验签，那么此时才需要最新 OpenSSL 3.5以上版本。
+- 如果希望不调用 CloudHSM，而是在加密机之外的应用代码中用 OpenSSL 库解析 ML-DSA 公钥、用 OpenSSL 库 + 公钥进行验签，那么此时才需要最新 OpenSSL 3.5以上版本。
 
 针对第二个场景，可不替换本机 OpenSSL 库，而是独立安装一个OpenSSL 3.5 版本，采用从源代码做编译并安装到 `/opt` 下的独立目录，这样不会覆盖系统自带的库。此外，也可以用容器方式，在本机启动一个 Ubuntu 26.04 容器，在其中运行 OpenSSL 软件库。
 
@@ -234,7 +234,7 @@ ldd /opt/cloudhsm/bin/cloudhsm-cli
 - Java 应用程序如何连接 AWS 服务的 API（如 KMS、S3），这个 TLS 连接是否支持 PQC 算法；
 - 在 CloudHSM 加密机内如何生成 ML-DSA 密钥并签名。
 
-需要区分的是，JDK 的版本是否内置后量子 TLS（PQ-TLS），影响的是应用通过 JSSE 连接到 AWS 服务 API 端点时候发起或接收的 TLS 连接，这是一个网络通道需求；JCE Provider 与 HSM 之间的数据通道由 SDK 本地库自行建立，不经过 JSSE，与 JDK 版本无关。第二点 CloudHSM 上的 ML-DSA 运算在 CloudHSM 内完成，并不依赖当前 JDK 是否支持 PQC 算法。所以二者是两个独立问题。虽然如此，第二点，JDK 的版本也有最低要求，CloudHSM JCE Provider SDK 5.18 系列要求的最低版本是 JDK 17。
+需要区分的是，JDK 的版本是否内置后量子 TLS（PQ-TLS），影响的是应用通过 JSSE 连接到 AWS 服务 API 端点时发起或接收的 TLS 连接，这是一个网络通道需求；JCE Provider 与 HSM 之间的数据通道由 SDK 本地库自行建立，不经过 JSSE，与 JDK 版本无关。第二点是 CloudHSM 上的 ML-DSA 运算在 CloudHSM 内完成，并不依赖当前 JDK 是否支持 PQC 算法。所以二者是两个独立问题。虽然如此，第二点，JDK 的版本也有最低要求，CloudHSM JCE Provider SDK 5.18 系列要求的最低版本是 JDK 17。
 
 如果选择 JDK 17 版本的话，由于内置的 JSSE 网络库是不支持 PQC 算法的，因此连接 AWS 服务 API 时无法使用 PQ-TLS，存在“先截获、后解密”的风险。此时可以使用 AWS SDK for Java 2.x 的 AWS CRT HTTP 客户端（2.35.11 及以上版本默认启用 PQ-TLS），这样建立 TLS 的过程不再由 JDK 17 的 JSSE 负责，而是改由 AWS CRT 实现。此时的集成工作更加麻烦，只添加 pom.xml 依赖不会改变 AWS SDK 的行为，而是代码里要用 `AwsCrtAsyncHttpClient.builder().build()` 构建 HTTP 客户端，并传给 KMS、S3 等服务客户端的 `.httpClient(...)`，才能使网络连接满足 PQC 算法要求。这一个步骤会带来显著的应用程序改造需求。所以选择支持 PQC 的 JDK 版本意味着更少的改动。
 
@@ -735,7 +735,7 @@ CloudHSM 侧验签确认了签名与 μ 的对应关系，下面再用 CloudHSM 
 
 ### 6、离线环境使用 OpenSSL（要求 3.5.0 以上版本）基于公钥做验签（模拟设备本地不连接 CloudHSM）
 
-以上例子对小体积数据文件（raw模式传入）、大体积数据文件（external mu 模式计算 SHAKE-256）的验签都是采用的 CloudHSM CLI 来连接加密机做验签。ML-DSA 标准也允许不通过加密机，只在 OpenSSL 层面基于公钥做验签。这类需求因为设备端或第三方验签程序通常是终端设备，位于外部的网络环境、甚至是离线断网的环境，由此就不能连接到 CloudHSM 核心应用。因此这种场景校验时候，需要由高版本的 OpenSSL 来完成，要求版本为 3.5.0 及以上，即可在本地完成离线校验。
+以上例子对小体积数据文件（raw模式传入）、大体积数据文件（external mu 模式计算 SHAKE256）的验签都是采用的 CloudHSM CLI 来连接加密机做验签。ML-DSA 标准也允许不通过加密机，只在 OpenSSL 层面基于公钥做验签。这类需求因为设备端或第三方验签程序通常是终端设备，位于外部的网络环境、甚至是离线断网的环境，由此就不能连接到 CloudHSM 核心应用。因此这种场景校验时，需要由高版本的 OpenSSL 来完成，要求版本为 3.5.0 及以上，即可在本地完成离线校验。
 
 本文前边所有实验运行环境是在 Ubuntu 22.04 的操作系统中，前文介绍过不方便升级本机 OpenSSL，因此选择在本机操作系统上，临时启动一个容器环境，容器镜像是 Ubuntu 26.04 系统，此镜像中系统自带的 OpenSSL 是 3.5.5 版本，满足对 ML-DSA 模式验签。
 
@@ -1276,7 +1276,7 @@ java -jar $JAR offline-verify \
 
 注意：JDK 25 的 ML-DSA 实现会把全部消息缓存在内存中再计算，即使代码以流式方式调用 `update()` 也是如此。本文实测，对 300 MB 文件验签时 `-Xmx1g` 会发生 `OutOfMemoryError`，`-Xmx1536m` 可以成功，堆内存约需文件大小的 4 到 5 倍。在内存受限的终端设备上验证大体积固件包时，需要按文件大小规划堆内存，或选择能够以流式方式计算 μ 的验签实现。
 
-Java 生成的签名同样可以用第四章第 6 节的 OpenSSL 3.5.5 命令来做验签成功。同一个文件的签名，在离线验签场景，OpenSSL 库和 JDK 25 都可以做验签。
+Java 生成的签名同样可以用第四章第 6 节的 OpenSSL 3.5.5 命令完成验签。同一个文件的签名，在离线验签场景，OpenSSL 库和 JDK 25 都可以做验签。
 
 ## 六、封装 PKCS#7/CMS
 
@@ -1335,14 +1335,14 @@ ContentInfo
 
 根据签名计算方式，RFC 5652 第 5.4 节规定了两种签名计算方式，区别在于 SignerInfo 中是否包含签名属性 `signedAttrs`：
 
-- 第一种不包含签名属性时，签名直接针对所有被签名的内容。对于纯 ML-DSA 而言，这意味着整个固件文件都要交给签名算法，因此大文件必须采用前文介绍的 external μ 方式，先用 SHAKE-256 计算出 external mu 值，然后再送给 CloudHSM 计算 ML-DSA 签名；
-- 第二种是包含签名属性时，签名方先用 `digestAlgorithm` 对内容计算摘要，将摘要写入 message-digest 属性，再对签名属性的完整 DER 编码做签名。DER 编码时使用 `SET OF` 的通用标签 `0x31`，而不是最终报文中隐式标签 `[0]` 对应的 `0xA0`。验签方重新计算内容摘要并与 message-digest 属性比较，再校验签名。此方式下，不涉及 SHAKE-256 计算 external mu 值。
+- 第一种不包含签名属性时，签名直接针对所有被签名的内容。对于纯 ML-DSA 而言，这意味着整个固件文件都要交给签名算法，因此大文件必须采用前文介绍的 external μ 方式，先用 SHAKE256 计算出 external mu 值，然后再送给 CloudHSM 计算 ML-DSA 签名；
+- 第二种是包含签名属性时，签名方先用 `digestAlgorithm` 对内容计算摘要，将摘要写入 message-digest 属性，再对签名属性的完整 DER 编码做签名。DER 编码时使用 `SET OF` 的通用标签 `0x31`，而不是最终报文中隐式标签 `[0]` 对应的 `0xA0`。验签方重新计算内容摘要并与 message-digest 属性比较，再校验签名。此方式下，不涉及 SHAKE256 计算 external mu 值。
 
 RFC 9882 推荐使用第二种签名属性。采用签名属性时，大文件的签名流程如下：
 
 ```shell
 firmware.bin（300 MB）
-    │  在应用服务器本地以流式方式计算 SHA-512 或 SHAKE-256
+    │  在应用服务器本地以流式方式计算 SHA-512 或 SHAKE256
     ▼
 签名属性：content-type、signing-time、message-digest（64 字节）、CMSAlgorithmProtection
     │  DER 编码（本文实测为 183 字节）
@@ -1391,9 +1391,9 @@ RFC 9882 要求所有实现必须支持 SHA-512，并建议支持 SHAKE256，二
 
 > 本节涉及的代码：`cms/pom.xml`，以及 `cms/src/main/java/com/example/cloudhsm/mldsa/cms/HsmMlDsaContentSigner.java`。
 
-JCE Provider SDK 5 只提供 `ML-DSA`、`ML-DSA-EXTERNAL-MU` 等签名原语，SDK 的 Jar 包中没有生成 CMS 的类；JDK 也没有公开的 CMS API，`sun.security.pkcs` 包属于 JDK 内部实现，不适合在业务代码中使用，所以需要引入第三方库来做封装。因此本章使用 Bouncy Castle 的 `bcpkix` 库组装 X.509 证书与 CMS 结构，签名运算仍由 CloudHSM 完成。注意，引入的第三方库需要升级最新版本，避免潜在安全漏洞。
+JCE Provider SDK 5 只提供 `ML-DSA`、`ML-DSA-EXTERNAL-MU` 等签名原语，SDK 的 Jar 包中没有生成 CMS 的类；JDK 也没有公开的 CMS API，`sun.security.pkcs` 包属于 JDK 内部实现，不适合在业务代码中使用，所以需要引入第三方库来做封装。因此本章使用 Bouncy Castle 的 `bcpkix` 库组装 X.509 证书与 CMS 结构，签名运算仍由 CloudHSM 完成。注意，引入的第三方库需要升级到最新版本，避免潜在安全漏洞。
 
-本章代码放在仓库的 `cms` 子目录中，构建时候作为独立的 Maven 项目构建，生成独立的 Jar 包。由此第五章介绍 sample code 使用的 `pom.xml` 与 `target/cloudhsm-ml-dsa.jar` 不需要引入 Bouncy Castle。本章代码复用第五章 `CloudHsmMlDsa.java` 中的密钥检索与 HSM 签名方法，`cms/pom.xml` 通过 `build-helper-maven-plugin` 将第五章的源码目录 `../src/main/java` 一并加入编译，不需要复制代码，也不需要先安装第五章的构建产物。项目结构如下：
+本章代码放在仓库的 `cms` 子目录中，构建时作为独立的 Maven 项目构建，生成独立的 Jar 包。由此第五章介绍 sample code 使用的 `pom.xml` 与 `target/cloudhsm-ml-dsa.jar` 不需要引入 Bouncy Castle。本章代码复用第五章 `CloudHsmMlDsa.java` 中的密钥检索与 HSM 签名方法，`cms/pom.xml` 通过 `build-helper-maven-plugin` 将第五章的源码目录 `../src/main/java` 一并加入编译，不需要复制代码，也不需要先安装第五章的构建产物。项目结构如下：
 
 ```shell
 cloudhsm-pqc-ml-dsa
@@ -1990,13 +1990,13 @@ CloudHSM 仲裁认证不能覆盖所有根 CA 风险，还需要配合以下措�
 
 至此，本章完成了使用 CloudHSM 中的 ML-DSA 私钥生成 RFC 9882 格式的 CMS 签名，分别使用 OpenSSL 3.5 与 JDK 25 在不连接 CloudHSM 的环境中完成校验，并说明了生产环境中分离根 CA 与 OTA 签名密钥、使用仲裁保护根 CA 私钥以及轮换 OTA 签名密钥的方法。
 
-## 七、整体环境升级 PQC 时候关于 AWS 基础服务的升级建议
+## 七、整体环境升级 PQC 时关于 AWS 基础服务的升级建议
 
 ### 1、调用 AWS API 的服务的升级建议
 
 在 AWS 环境上，除了 CloudHSM 使用的算法要升级到 PQC，基础环境也需要同步升级。这包括：所有调用 AWS API 的程序嵌入的 AWS SDK（如读写 S3 的程序），用户流量入口的 CloudFront CDN 服务和 ELB 负载均衡（含七层负载均衡 ALB 和四层负载均衡 NLB）。
 
-在整个应用系统体系中，多个应用组件可能分别调用了 AWS S3、AWS 消息服务 MQ、非关系型/键值数据库 DynamoDB 等。这些服务都是 Restful 形式的接口，他们使用的 HTTPS 断点的算法都需要升级。由于 AWS 一侧已经完成了这些服务的升级，因此需要在客户端程序中，更新嵌入的 AWS SDK 到当前最新版，并重新构建编译软件代码。由此，应用程序将会使用 TLS 1.3 和 PQC 算法与 AWS API 建立联系。
+在整个应用系统体系中，多个应用组件可能分别调用了 S3、消息服务、非关系型/键值数据库 DynamoDB 等。这些服务的接口包括控制平面和数据平面，它们都是 RESTful 形式的接口，与 HTTPS 端点建立 TLS 连接的过程都需要升级到 PQC 算法。AWS 正在所有面向客户的服务端点上逐步部署 ML-KEM 混合密钥交换，因此需要在客户端程序中，更新嵌入的 AWS SDK 到当前最新版，并重新构建编译软件代码。由此，应用程序调用 API 时，将会使用 TLS 1.3 和 PQC 算法与 AWS 的控制平面和数据平面建立联系。
 
 此外，与本文讨论的 JDK 版本选择问题类似，如果您使用的开发语言框架的网络层是依赖 OpenSSL 的，您还需要升级 OpenSSL  到 3.5 或更高版本。如果您用到的开发框架是自身有网络库不依赖 OpenSSL，那么直接升级到最新版开发框架即可。
 
@@ -2006,7 +2006,7 @@ CloudHSM 仲裁认证不能覆盖所有根 CA 风险，还需要配合以下措�
 
 针对四层负载均衡 NLB，推荐使用相同的 `ELBSecurityPolicy-TLS13-1-2-Res-PQ-2025-09` TLS 安全策略；需要 FIPS 安全策略时，选择 `ELBSecurityPolicy-TLS13-1-2-Res-FIPS-PQ-2025-09`。这些策略仅适用于配置了 TLS 监听器、由 NLB 终止 TLS 连接的场景。如果 NLB 使用 TCP 监听器透传加密流量，TLS 与 PQC 算法由后端应用负责配置，NLB 本身不参与协商。
 
-针对 CloudFront CDN 服务，为支持 TLS 1.3 且向下兼顾 TLS 1.2 客户端，推荐使用 `TLSv1.2_2025` 安全策略；如果能够确认所有客户端均支持 TLS 1.3，可以选择更严格的 `TLSv1.3_2025`。CloudFront 的查看器到边缘节点连接默认支持 TLS 1.3，并在客户端支持时使用混合后量子密钥交换；安全策略主要决定允许回落到的最低 TLS 版本和密码套件。需要注意，本策略只针对绑定了自有域名 CNAME 的发布点菜有效，此时自定义 SSL/TLS 证书时才能选择上述安全策略，如果一个 CDN 发布点没有绑定任何域名，而是使用 AWS 默认的 `*.cloudfront.net` 证书时，CloudFront 会把安全策略固定为 `TLSv1`。
+针对 CloudFront CDN 服务，为支持 TLS 1.3 且向下兼顾 TLS 1.2 客户端，推荐使用 `TLSv1.2_2025` 安全策略；如果能够确认所有客户端均支持 TLS 1.3，可以选择更严格的 `TLSv1.3_2025`。CloudFront 的查看器到边缘节点连接默认支持 TLS 1.3，并在客户端支持时使用混合后量子密钥交换；安全策略主要决定允许回落到的最低 TLS 版本和密码套件。需要注意，本策略只针对绑定了自有域名 CNAME 的发布点才有效，此时自定义 SSL/TLS 证书时才能选择上述安全策略，如果一个 CDN 发布点没有绑定任何域名，而是使用 AWS 默认的 `*.cloudfront.net` 证书时，CloudFront 会把安全策略固定为 `TLSv1`。
 
 ## 八、参考文档
 
